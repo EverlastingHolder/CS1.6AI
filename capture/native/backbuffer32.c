@@ -82,6 +82,7 @@ static WglSwapBuffersFn g_real_wgl_swap_buffers;
 static SRWLOCK g_resource_lock = SRWLOCK_INIT;
 static HANDLE g_mutex_handle;
 static BackbufferHeader *g_header;
+static BackbufferProfile *g_profile;
 static volatile LONG g_retry_at;
 static volatile LONG g_hooks_ready;
 static DWORD g_tls_index = TLS_OUT_OF_INDEXES;
@@ -146,6 +147,15 @@ static BOOL try_open_mapping(void)
         mutex = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, mutex_name);
     }
     if (header != NULL && mutex != NULL) {
+        WCHAR profile_name[112];
+        wsprintfW(profile_name, L"Local\\CS16AI.Backbuffer.Profile.%lu",
+                  (unsigned long)GetCurrentProcessId());
+        HANDLE profile = OpenFileMappingW(FILE_MAP_WRITE, FALSE, profile_name);
+        if (profile != NULL) {
+            g_profile = (BackbufferProfile *)MapViewOfFile(
+                profile, FILE_MAP_WRITE, 0, 0, sizeof(BackbufferProfile));
+            CloseHandle(profile);
+        }
         g_mutex_handle = mutex;
         g_header = header;
         CloseHandle(mapping);
@@ -451,7 +461,12 @@ static void publish_gpu_error(void)
     }
 }
 
-static void produce_gpu_frame(HDC dc, LONG mode)
+static void profile_stamp(LARGE_INTEGER *stamp)
+{
+    if (g_profile != NULL) QueryPerformanceCounter(stamp);
+}
+
+static void produce_gpu_frame(HDC dc, LONG mode, LONG swap)
 {
     GLint width, height;
     const BOOL prepare_cnn = mode == BACKBUFFER_CNN_MODE;
@@ -464,10 +479,12 @@ static void produce_gpu_frame(HDC dc, LONG mode)
     DWORD wait_result;
     BOOL locked = FALSE;
     GLenum gl_error;
+    LARGE_INTEGER timings[7];
 
     if (g_header == NULL || g_mutex_handle == NULL ||
         InterlockedCompareExchange(&g_header->enabled, 0, 0) != mode ||
         wglGetCurrentContext() == NULL) return;
+    profile_stamp(&timings[0]);
     window = WindowFromDC(dc);
     if (window == NULL || !GetClientRect(window, &client)) {
         gpu_fail(BACKBUFFER_GPU_CONTEXT,
@@ -496,7 +513,11 @@ static void produce_gpu_frame(HDC dc, LONG mode)
     }
 
     wait_result = WaitForSingleObject(g_mutex_handle, 0);
-    if (wait_result != WAIT_OBJECT_0 && wait_result != WAIT_ABANDONED) return;
+    if (wait_result != WAIT_OBJECT_0 && wait_result != WAIT_ABANDONED) {
+        if (g_profile) InterlockedIncrement(&g_profile->metadata_busy);
+        return;
+    }
+    profile_stamp(&timings[1]);
     if (InterlockedCompareExchange(&g_header->enabled, 0, 0) != mode) {
         ReleaseMutex(g_mutex_handle);
         return;
@@ -504,6 +525,7 @@ static void produce_gpu_frame(HDC dc, LONG mode)
     gpu_set_stage(BACKBUFFER_GPU_SHARED_LOCK);
     hr = IDXGIKeyedMutex_AcquireSync(g_gpu.keyed_mutex, 0, 0);
     if (hr == DXGI_ERROR_WAIT_TIMEOUT || hr == (HRESULT)WAIT_TIMEOUT) {
+        if (g_profile) InterlockedIncrement(&g_profile->texture_busy);
         ReleaseMutex(g_mutex_handle);
         return;
     }
@@ -515,11 +537,13 @@ static void produce_gpu_frame(HDC dc, LONG mode)
         return;
     }
 
+    profile_stamp(&timings[2]);
     gpu_set_stage(BACKBUFFER_GPU_INTEROP_LOCK);
     if (!g_wgl_dx_lock_objects(g_gpu.interop_device, 1, &g_gpu.interop_object)) {
         gpu_fail(BACKBUFFER_GPU_INTEROP_LOCK, (LONG)GetLastError());
         goto fail_locked;
     }
+    profile_stamp(&timings[3]);
     locked = TRUE;
     glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &old_read_fbo);
     glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &old_draw_fbo);
@@ -545,16 +569,19 @@ static void produce_gpu_frame(HDC dc, LONG mode)
         gpu_fail(BACKBUFFER_GPU_BLIT, (LONG)gl_error);
         goto fail_locked;
     }
+    profile_stamp(&timings[4]);
     if (!g_wgl_dx_unlock_objects(g_gpu.interop_device, 1, &g_gpu.interop_object)) {
         locked = FALSE;
         gpu_fail(BACKBUFFER_GPU_INTEROP_LOCK, (LONG)GetLastError());
         goto fail_locked;
     }
+    profile_stamp(&timings[5]);
     locked = FALSE;
 
     ID3D11DeviceContext_CopyResource(g_gpu.context,
                                      (ID3D11Resource *)g_gpu.shared_texture,
                                      (ID3D11Resource *)g_gpu.interop_texture);
+    profile_stamp(&timings[6]);
     gpu_set_stage(BACKBUFFER_GPU_SHARED_RELEASE);
     hr = IDXGIKeyedMutex_ReleaseSync(g_gpu.keyed_mutex, 1);
     if (hr != S_OK) {
@@ -574,7 +601,15 @@ static void produce_gpu_frame(HDC dc, LONG mode)
     g_header->gpu_adapter = g_gpu.adapter_luid;
     g_header->gpu_error = 0;
     g_header->gpu_stage = BACKBUFFER_GPU_READY;
-    InterlockedIncrement(&g_header->published);
+    LONG sequence = InterlockedIncrement(&g_header->published);
+    if (g_profile) {
+        g_profile->sequence = sequence;
+        g_profile->swap = swap;
+        g_profile->metadata_busy_at_publish = InterlockedCompareExchange(&g_profile->metadata_busy, 0, 0);
+        g_profile->texture_busy_at_publish = InterlockedCompareExchange(&g_profile->texture_busy, 0, 0);
+        for (unsigned i = 0; i < ARRAYSIZE(timings); ++i)
+            g_profile->qpc[i] = timings[i].QuadPart;
+    }
     ReleaseMutex(g_mutex_handle);
     return;
 
@@ -667,9 +702,9 @@ static BOOL capture_before_swap(HDC dc)
 
     /* Swaps is deliberately atomic and outside the pixel-copy mutex so a
        contended receiver never stalls the game or hides an observed swap. */
-    InterlockedIncrement(&g_header->swaps);
+    LONG swap = InterlockedIncrement(&g_header->swaps);
     if (enabled == 2) read_backbuffer(dc);
-    else if (enabled == 3 || enabled == BACKBUFFER_CNN_MODE) produce_gpu_frame(dc, enabled);
+    else if (enabled == 3 || enabled == BACKBUFFER_CNN_MODE) produce_gpu_frame(dc, enabled, swap);
     return TRUE;
 }
 

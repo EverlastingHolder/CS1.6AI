@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$GamePath, [ValidateRange(1,100000)][int]$Frames=100, [switch]$VerifyPixels, [string]$OutputDirectory)
+param([Parameter(Mandatory)][string]$GamePath, [ValidateRange(1,100000)][int]$Frames=100, [switch]$VerifyPixels, [string]$OutputDirectory, [string]$ProfileDirectory, [switch]$VerifyTelemetryPixels)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (-not $OutputDirectory) { $OutputDirectory = Join-Path $root 'work/v2/capture' }
@@ -15,7 +15,21 @@ foreach ($name in 'backbuffer32.dll', 'backbuffer-bench32.exe', 'capture-receive
 $server = $null
 $originalTemp = $env:TEMP
 $originalTmp = $env:TMP
+$originalProfile = $env:CS16_CAPTURE_PROFILE
+$originalTelemetryPixels = $env:CS16_CAPTURE_TELEMETRY_PIXELS
 try {
+    $env:CS16_CAPTURE_PROFILE = $null
+    $env:CS16_CAPTURE_TELEMETRY_PIXELS = $null
+    if ($VerifyTelemetryPixels -and -not $ProfileDirectory) { throw 'Telemetry pixel checks require -ProfileDirectory.' }
+    if ($ProfileDirectory) {
+        if ($VerifyPixels) { throw 'Run pixel readback separately from performance profiling.' }
+        $profile = (New-Item -ItemType Directory -Force -Path $ProfileDirectory).FullName
+        foreach ($name in 'receiver.jsonl','consumer.jsonl','telemetry-luma.bin') {
+            if (Test-Path -LiteralPath (Join-Path $profile $name)) { throw "Profile already exists in $profile." }
+        }
+        $env:CS16_CAPTURE_PROFILE = Join-Path $profile 'receiver.jsonl'
+        if ($VerifyTelemetryPixels) { $env:CS16_CAPTURE_TELEMETRY_PIXELS = '1' }
+    }
     # Steam's game startup needs a writable temp directory in the invoking session.
     $env:TEMP = (New-Item -ItemType Directory -Force -Path (Join-Path $root 'work/v2/tmp')).FullName
     $env:TMP = $env:TEMP
@@ -36,6 +50,8 @@ try {
 } finally {
     $env:TEMP = $originalTemp
     $env:TMP = $originalTmp
+    $env:CS16_CAPTURE_PROFILE = $originalProfile
+    $env:CS16_CAPTURE_TELEMETRY_PIXELS = $originalTelemetryPixels
     if ($server) {
         if (-not $server.HasExited) { Stop-Process -InputObject $server -Force }
         $server.WaitForExit()

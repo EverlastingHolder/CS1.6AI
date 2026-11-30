@@ -131,13 +131,26 @@ impl ImportedFrame {
     /// the same HIP device, producer lifetime and that no new frame can overwrite
     /// the source until this synchronous copy finishes.
     pub unsafe fn copy_to(&self, destination: *mut c_void, frame_bytes: usize) -> Result<()> {
+        unsafe { self.copy_to_with_markers(destination, frame_bytes, || {}) }
+    }
+
+    /// Copy using the same operations as `copy_to`, calling the marker before
+    /// the copy, between copy and device sync, and after device sync.
+    /// # Safety
+    /// The caller must meet the requirements of `copy_to`.
+    pub unsafe fn copy_to_with_markers(
+        &self, destination: *mut c_void, frame_bytes: usize, mut mark: impl FnMut(),
+    ) -> Result<()> {
         ensure!(self.handle_type == hipExternalMemoryHandleType_enum_hipExternalMemoryHandleTypeD3D12Resource,
             "only committed D3D12 resources are supported for copying");
         ensure!(!destination.is_null() && frame_bytes > 0 && frame_bytes as u64 <= self.allocation_bytes,
             "invalid destination or frame size");
+        mark();
         let status = unsafe { hipMemcpy(destination, self.mapped_pointer, frame_bytes, hipMemcpyKind_hipMemcpyDeviceToDevice) };
+        mark();
         ensure!(status == 0, "HIP D2D copy failed: {status}");
         let status = unsafe { hipDeviceSynchronize() };
+        mark();
         ensure!(status == 0, "HIP synchronization failed: {status}");
         Ok(())
     }

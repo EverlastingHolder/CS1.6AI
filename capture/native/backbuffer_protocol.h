@@ -38,6 +38,18 @@ typedef struct BackbufferHeader {
     LONG gpu_error;
 } BackbufferHeader;
 
+/* Optional sidecar. The frame sample is protected by the publication mutex. */
+typedef struct BackbufferProfile {
+    LONG metadata_busy;
+    LONG texture_busy;
+    LONG sequence;
+    LONG swap;
+    LONG metadata_busy_at_publish;
+    LONG texture_busy_at_publish;
+    LONGLONG qpc[7];
+} BackbufferProfile;
+_Static_assert(sizeof(BackbufferProfile) == 80, "backbuffer profile layout");
+
 #define BACKBUFFER_GPU_MAPPING_BYTES sizeof(BackbufferHeader)
 #define BACKBUFFER_MAPPING_BYTES (sizeof(BackbufferHeader) + \
     (SIZE_T)BACKBUFFER_MAX_WIDTH * BACKBUFFER_MAX_HEIGHT * 4)

@@ -100,6 +100,26 @@ enum FrameOutput {
     PackedShared,
 }
 
+struct GpuTimestamps {
+    heap: ID3D12QueryHeap,
+    readback: ID3D12Resource,
+    frequency: u64,
+}
+
+impl GpuTimestamps {
+    fn elapsed_ms(&self) -> Result<f64> {
+        let mut mapped = std::ptr::null_mut();
+        unsafe {
+            self.readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 16 }), Some(&mut mapped))?;
+        }
+        ensure!(!mapped.is_null(), "D3D12 timestamp mapping was null");
+        let [start, end] = unsafe { mapped.cast::<[u64; 2]>().read() };
+        unsafe { self.readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
+        ensure!(end >= start, "non-monotonic GPU timestamps");
+        Ok((end - start) as f64 * 1000.0 / self.frequency as f64)
+    }
+}
+
 pub struct GpuPreprocessor {
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
@@ -121,6 +141,7 @@ pub struct GpuPreprocessor {
     hip_shared_handle: Option<HANDLE>,
     // Keep the source texture alive until the GPU has finished reading it.
     pending_source: Option<ID3D12Resource>,
+    timestamps: Option<GpuTimestamps>,
 }
 
 impl GpuPreprocessor {
@@ -379,7 +400,36 @@ impl GpuPreprocessor {
                 }
             ],
             hip_shared_handle,
+            timestamps: None,
         })
+    }
+
+    pub(crate) fn enable_profiling(&mut self) -> Result<()> {
+        let mut heap = None;
+        let mut readback = None;
+        let frequency = unsafe { self.queue.GetTimestampFrequency() }?;
+        ensure!(frequency > 0, "D3D12 timestamp frequency is zero");
+        unsafe {
+            self.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+                Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0,
+            }, &mut heap)?;
+            self.device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..default_heap_properties() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 16, Height: 1,
+                    DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COPY_DEST, None, &mut readback,
+            )?;
+        }
+        self.timestamps = Some(GpuTimestamps {
+            heap: heap.context("no timestamp heap")?,
+            readback: readback.context("no timestamp readback")?,
+            frequency,
+        });
+        Ok(())
     }
 
     /// Resize and convert a BGRA8 texture entirely on the GPU.
@@ -444,6 +494,8 @@ impl GpuPreprocessor {
         texture: &ID3D12Resource,
         width: u32,
         height: u32,
+        cpu_qpc: &mut [i64; 3],
+        gpu_ms: &mut Option<f64>,
     ) -> Result<(u64, usize, usize)> {
         ensure!(
             self.hip_shared_handle.is_some(),
@@ -453,6 +505,8 @@ impl GpuPreprocessor {
             width >= 5 && height >= 5,
             "source texture is too small to crop"
         );
+        let profiling = self.timestamps.is_some();
+        cpu_qpc[0] = crate::profile::stamp(profiling);
         self.prepare_with_crop_format(
             texture,
             width,
@@ -462,7 +516,12 @@ impl GpuPreprocessor {
             true,
             FrameOutput::PackedShared,
         )?;
+        cpu_qpc[1] = crate::profile::stamp(profiling);
         self.wait_previous_if_needed()?;
+        cpu_qpc[2] = crate::profile::stamp(profiling);
+        if let Some(timestamps) = &self.timestamps {
+            *gpu_ms = Some(timestamps.elapsed_ms()?);
+        }
         self.hip_shared_buffer_info()
     }
 
@@ -610,6 +669,7 @@ impl GpuPreprocessor {
                 .CreateShaderResourceView(Some(texture), Some(&srv_desc), cpu_start);
         }
 
+        let timestamps = self.timestamps.as_ref().filter(|_| matches!(output, FrameOutput::PackedShared));
         unsafe {
             self.allocator
                 .Reset()
@@ -617,6 +677,9 @@ impl GpuPreprocessor {
             self.command_list
                 .Reset(&self.allocator, Some(&self.pipeline))
                 .context("resetting preprocessing command list")?;
+            if let Some(t) = timestamps {
+                self.command_list.EndQuery(&t.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            }
             self.command_list.ResourceBarrier(&[
                 transition_barrier(
                     texture,
@@ -692,6 +755,10 @@ impl GpuPreprocessor {
                     D3D12_RESOURCE_STATE_COPY_SOURCE,
                     D3D12_RESOURCE_STATE_COMMON,
                 )]);
+            }
+            if let Some(t) = timestamps {
+                self.command_list.EndQuery(&t.heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                self.command_list.ResolveQueryData(&t.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &t.readback, 0);
             }
             self.command_list
                 .Close()

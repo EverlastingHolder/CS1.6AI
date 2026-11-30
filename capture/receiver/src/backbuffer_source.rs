@@ -53,6 +53,7 @@ const GPU_STAGE_SIZE_CHANGED: i32 = 13;
 const MAPPING_HEADER_BYTES: usize = 56;
 const PRODUCER_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const MUTEX_TIMEOUT: Duration = Duration::from_secs(2);
+use crate::profile::{NativeProfile, stamp};
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -79,6 +80,9 @@ pub(crate) struct BackbufferFrame {
     pub(crate) ready_qpc: i64,
     pub(crate) source_width: u32,
     pub(crate) source_height: u32,
+    pub(crate) native_profile: Option<NativeProfile>,
+    pub(crate) copy_qpc: [i64; 6],
+    pub(crate) copy_retries: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -91,6 +95,7 @@ pub(crate) struct BackbufferStats {
     pub(crate) gpu_stage: i32,
     pub(crate) gpu_error: i32,
     pub(crate) gpu_handle_present: bool,
+    native_profile: Option<NativeProfile>,
 }
 
 struct KernelHandle(HANDLE);
@@ -164,6 +169,7 @@ pub(crate) struct BackbufferSource {
     mutex: KernelHandle,
     process: KernelHandle,
     mapping: MappingView,
+    profile_mapping: Option<MappingView>,
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
     d3d11_device: Option<ID3D11Device>,
@@ -187,6 +193,7 @@ impl BackbufferSource {
         pid: u32,
         device: &ID3D12Device,
         queue: &ID3D12CommandQueue,
+        profile: bool,
     ) -> Result<Self> {
         ensure!(pid != 0, "backbuffer producer PID must be nonzero");
         ensure!(
@@ -219,6 +226,14 @@ impl BackbufferSource {
             "mapping the backbuffer protocol header failed"
         );
         let mapping = MappingView(view);
+        let profile_mapping = if profile {
+            let name = wide(&format!("Local\\CS16AI.Backbuffer.Profile.{pid}"));
+            let handle = KernelHandle(unsafe { OpenFileMappingW(FILE_MAP_READ.0, false, PCWSTR(name.as_ptr())) }
+                .context("opening the backbuffer profile mapping")?);
+            let view = unsafe { MapViewOfFile(handle.0, FILE_MAP_READ, 0, 0, 8 + size_of::<NativeProfile>()) };
+            ensure!(!view.Value.is_null(), "mapping the backbuffer profile failed");
+            Some(MappingView(view))
+        } else { None };
         let mutex = unsafe {
             OpenMutexW(
                 SYNCHRONIZATION_SYNCHRONIZE | MUTEX_MODIFY_STATE,
@@ -238,6 +253,7 @@ impl BackbufferSource {
             mutex,
             process,
             mapping,
+            profile_mapping,
             device: device.clone(),
             queue: queue.clone(),
             d3d11_device: None,
@@ -304,6 +320,8 @@ impl BackbufferSource {
             "backbuffer GPU resources are not initialized"
         );
         let deadline = Instant::now() + timeout;
+        let mut copy_qpc = [0; 6];
+        let mut copy_retries = 0;
         loop {
             let stats = self.snapshot()?;
             if stats.gpu_error != 0 {
@@ -316,7 +334,7 @@ impl BackbufferSource {
             // There is one consumer. A published frame holds key 1 until this
             // consumer copies it and releases key 0; the producer cannot
             // publish another frame between this snapshot and that copy.
-            if stats.sequence != self.last_sequence && self.copy_frame()? {
+            if stats.sequence != self.last_sequence && self.copy_frame(&mut copy_qpc)? {
                 self.last_sequence = stats.sequence;
                 return Ok(Some(BackbufferFrame {
                     texture: self
@@ -329,7 +347,13 @@ impl BackbufferSource {
                     ready_qpc: stats.ready_qpc,
                     source_width: stats.source_width,
                     source_height: stats.source_height,
+                    native_profile: stats.native_profile,
+                    copy_qpc,
+                    copy_retries,
                 }));
+            }
+            if self.profile_mapping.is_some() && stats.sequence != self.last_sequence {
+                copy_retries += 1;
             }
             if Instant::now() >= deadline {
                 return Ok(None);
@@ -350,6 +374,13 @@ impl BackbufferSource {
             gpu_stage: header.gpu_stage,
             gpu_error: header.gpu_error,
             gpu_handle_present: header.gpu_handle != 0,
+            native_profile: self.profile_mapping.as_ref().and_then(|mapping| {
+                // Skip the live counters. The remaining fields are published
+                // under the same mutex as the frame's metadata.
+                let ptr = unsafe { mapping.0.Value.cast::<u8>().add(8).cast::<NativeProfile>() };
+                let sample = unsafe { ptr::read_volatile(ptr) };
+                (sample.sequence != 0 && sample.sequence == header.published as u32).then_some(sample)
+            }),
         })
     }
 
@@ -533,7 +564,9 @@ impl BackbufferSource {
         Ok(())
     }
 
-    fn copy_frame(&mut self) -> Result<bool> {
+    fn copy_frame(&mut self, timings: &mut [i64; 6]) -> Result<bool> {
+        let profile = self.profile_mapping.is_some();
+        timings[0] = stamp(profile);
         // Protect the single output texture if a future caller submits async
         // inference. Today inference is synchronous; this also provides a safe
         // GPU ordering boundary without a CPU readback or CPU wait.
@@ -573,25 +606,30 @@ impl BackbufferSource {
             acquired.0 == 0,
             "could not acquire producer texture: {acquired:?}"
         );
+        timings[1] = stamp(profile);
         self.fence_value = self.fence_value.wrapping_add(1).max(1);
         let copy = (|| -> Result<()> {
             unsafe { self.queue.Signal(d3d12_fence, self.fence_value) }
                 .context("signaling D3D12 queue before reusing capture output")?;
             unsafe { context.Wait(d3d11_fence, self.fence_value) }
                 .context("waiting for prior D3D12 use before overwriting capture output")?;
+            timings[2] = stamp(profile);
             unsafe { context.CopyResource(&output_resource, &source_resource) };
             Ok(())
         })();
+        timings[3] = stamp(profile);
         let release =
             unsafe { keyed_mutex.ReleaseSync(0) }.context("releasing producer's keyed texture");
         copy?;
         release?;
+        timings[4] = stamp(profile);
         self.fence_value = self.fence_value.wrapping_add(1).max(1);
         unsafe { context.Signal(d3d11_fence, self.fence_value) }
             .context("signaling shared fence after backbuffer copy")?;
         unsafe { context.Flush() };
         unsafe { self.queue.Wait(d3d12_fence, self.fence_value) }
             .context("ordering D3D12 inference after backbuffer copy")?;
+        timings[5] = stamp(profile);
         Ok(true)
     }
 

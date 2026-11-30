@@ -340,6 +340,7 @@ int wmain(int argc, wchar_t **argv) {
     double drain_seconds = 0;
     BOOL bmp_written = FALSE, timer_resolution_enabled = FALSE;
     BOOL background_mode = FALSE, keep_game_open = FALSE;
+    HANDLE profile_mapping = NULL;
     wchar_t mapping_name[128], mutex_name[160];
 
     ZeroMemory(&gpu_receiver, sizeof(gpu_receiver));
@@ -410,6 +411,17 @@ int wmain(int argc, wchar_t **argv) {
     header = (BackbufferHeader *)MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, mapping_size);
     if (!header) { print_win_error(L"MapViewOfFile(backbuffer mapping)", GetLastError()); goto cleanup; }
     ZeroMemory(header, mapping_size);
+    if (hip_mode && GetEnvironmentVariableW(L"CS16_CAPTURE_PROFILE", NULL, 0)) {
+        wchar_t profile_name[128];
+        _snwprintf_s(profile_name, ARRAYSIZE(profile_name), _TRUNCATE,
+                     L"Local\\CS16AI.Backbuffer.Profile.%lu", pi.dwProcessId);
+        profile_mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE,
+                                             0, sizeof(BackbufferProfile), profile_name);
+        if (!profile_mapping || GetLastError() == ERROR_ALREADY_EXISTS) {
+            print_win_error(L"CreateFileMappingW(backbuffer profile)", GetLastError());
+            goto cleanup;
+        }
+    }
     mutex = CreateMutexW(NULL, FALSE, mutex_name);
     if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
         print_win_error(L"CreateMutexW(backbuffer lock)", mutex ? ERROR_ALREADY_EXISTS : GetLastError());
@@ -746,5 +758,6 @@ cleanup:
     if (header) UnmapViewOfFile(header);
     if (mutex) CloseHandle(mutex);
     if (mapping) CloseHandle(mapping);
+    if (profile_mapping) CloseHandle(profile_mapping);
     return result;
 }
