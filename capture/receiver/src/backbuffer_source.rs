@@ -27,9 +27,13 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Fence, ID3D11Resource, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_FENCE_FLAG_SHARED, ID3D12CommandQueue, ID3D12Device, ID3D12Fence, ID3D12Resource,
+    D3D12_FENCE_FLAG_SHARED, D3D12_HEAP_FLAG_SHARED, D3D12_HEAP_PROPERTIES,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12CommandQueue, ID3D12Device,
+    ID3D12Fence, ID3D12Resource,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::System::Memory::{
     FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, OpenFileMappingW,
@@ -90,6 +94,53 @@ pub(crate) struct BackbufferStats {
 }
 
 struct KernelHandle(HANDLE);
+
+fn create_shared_output_texture(
+    device: &ID3D12Device,
+    d3d11_device: &ID3D11Device1,
+    width: u32,
+    height: u32,
+) -> Result<(ID3D12Resource, ID3D11Texture2D)> {
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        CreationNodeMask: 1,
+        VisibleNodeMask: 1,
+        ..Default::default()
+    };
+    let description = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(width),
+        Height: height,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS
+            | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let mut texture = None;
+    unsafe {
+        device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_SHARED,
+            &description,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut texture,
+        )
+    }
+    .context("allocating the shared D3D12 output texture")?;
+    let texture: ID3D12Resource = texture.context("D3D12 returned no output texture")?;
+    let handle = KernelHandle(
+        unsafe { device.CreateSharedHandle(&texture, None, GENERIC_ALL.0, PCWSTR::null()) }
+            .context("creating a shared handle for the output texture")?,
+    );
+    let d3d11_texture = unsafe { d3d11_device.OpenSharedResource1(handle.0) }
+        .context("opening the D3D12 output texture in D3D11")?;
+    Ok((texture, d3d11_texture))
+}
 
 impl Drop for KernelHandle {
     fn drop(&mut self) {
@@ -449,9 +500,9 @@ impl BackbufferSource {
             .context("querying producer texture IDXGIKeyedMutex")?;
 
         let (output_texture, output_shared_texture) =
-            crate::gpu_dxgi::create_shared_output_texture(
+            create_shared_output_texture(
                 &self.device,
-                &d3d11_device,
+                &device1,
                 stats.source_width,
                 stats.source_height,
             )?;

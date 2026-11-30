@@ -3,6 +3,7 @@ use anyhow::{Context, Result, ensure};
 use capture_hip::ImportedFrame;
 use cubecl_hip_sys::{hipSetDevice, hipMalloc, hipFree, hipMemcpy, hipMemcpyKind_hipMemcpyDeviceToHost};
 use serde_json::Value;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::{ffi::c_void, io::{BufRead, BufReader, Write}, net::{TcpListener,TcpStream}, process::{Command,Child}, ptr::null_mut, thread, time::{Duration,Instant}};
 
 struct Allocation(*mut c_void);
@@ -41,9 +42,13 @@ fn main() -> Result<()> {
     ensure!(unsafe { hipSetDevice(0) }==0, "cannot select HIP device 0");
     let listener=TcpListener::bind(("127.0.0.1",0))?;
     listener.set_nonblocking(true)?;
-    let mut child=Launcher(Command::new(launcher).arg(game).arg("--hip")
+    let mut command=Command::new(launcher);
+    command.arg(game).arg("--hip")
         .env("CS16_CAPTURE_PORT",listener.local_addr()?.port().to_string())
-        .env("CS16_CAPTURE_BACKGROUND","1").env("CS16_CAPTURE_KEEP_GAME_OPEN","0").spawn()?);
+        .env("CS16_CAPTURE_BACKGROUND","1").env("CS16_CAPTURE_KEEP_GAME_OPEN","0")
+        .env_remove("CS16_CAPTURE_VERIFY_PIXELS");
+    if verify { command.env("CS16_CAPTURE_VERIFY_PIXELS","1"); }
+    let mut child=Launcher(command.spawn()?);
     let deadline=Instant::now()+Duration::from_secs(120);
     let stream=loop {
         match listener.accept() {
@@ -72,7 +77,8 @@ fn main() -> Result<()> {
     let initial=request(&mut reader,"STATE HEADRESET 1")?;
     ensure!(initial["state"]["ms"]==0,"reset failed");
     let mut last_sequence=0;
-    let mut host_pixel_bytes=0;
+    let mut host_pixel_bytes: u64=0;
+    let mut reference_bgra_hash=None;
     let started=Instant::now();
     for index in 0..count {
         let mut reply=request(&mut reader,if index==0 {"FRAME"}else{"STEP 0"})?;
@@ -91,12 +97,18 @@ fn main() -> Result<()> {
             ensure!(unsafe { hipMemcpy(pixels.as_mut_ptr().cast(),destination.0,bytes,hipMemcpyKind_hipMemcpyDeviceToHost) }==0,"diagnostic readback failed");
             ensure!(pixels.chunks_exact(4).all(|p|p[3]==255),"invalid BGRA alpha");
             ensure!(pixels.chunks_exact(4).any(|p|p[..3].iter().any(|&v|v!=0)),"frame is black");
-            host_pixel_bytes=bytes;
+            let mut hash=DefaultHasher::new();
+            pixels.as_slice().hash(&mut hash);
+            let reference=number(&reply,"reference_bgra_hash")?;
+            ensure!(hash.finish()==reference,"HIP BGRA8 differs from the V1 D3D12 readback");
+            reference_bgra_hash=Some(format!("{reference:016x}"));
+            // One full readback in D3D12 and another in HIP.
+            host_pixel_bytes=2*u64::try_from(bytes)?;
         }
     }
     drop(destination);
-    drop(imported);
+    imported.close()?;
     ensure!(request(&mut reader,"QUIT")?["ok"]==true,"quit not acknowledged");
-    println!("{}",serde_json::json!({"frames":count,"seconds":started.elapsed().as_secs_f64(),"last_sequence":last_sequence,"host_pixel_bytes":host_pixel_bytes,"verified_pixels":verify,"frame_transport":"d3d12_hip_d2d"}));
+    println!("{}",serde_json::json!({"frames":count,"seconds":started.elapsed().as_secs_f64(),"last_sequence":last_sequence,"host_pixel_bytes":host_pixel_bytes,"verified_pixels":verify,"reference_bgra_hash":reference_bgra_hash,"frame_transport":"d3d12_hip_d2d"}));
     Ok(())
 }

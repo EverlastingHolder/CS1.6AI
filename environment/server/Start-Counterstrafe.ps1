@@ -44,8 +44,9 @@ try {
 
 $instanceName = "counterstrafe-$GamePort"
 $instancePath = Join-Path $projectPath "work/cs16/$instanceName"
-$amxxConfig = "addons/amxmodx/configs-$instanceName"
-$configName = "$instanceName.cfg"
+$amxxConfig = "addons/amxmodx/configs_counterstrafe_$GamePort"
+# GoldSrc truncates +command arguments at a hyphen.
+$configName = "counterstrafe_$GamePort.cfg"
 $pluginName = "$instanceName.amxx"
 $pluginSource = if ($AimTraining) {
     'aim_hall.sma'

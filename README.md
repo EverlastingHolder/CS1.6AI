@@ -16,14 +16,14 @@
 
 ## Запуск (Windows)
 
-Нужны Steam и установленная CS 1.6, локальный HLDS и AMX Mod X в work/cs16/server, прежний MinGW x86 (или явный путь к компилятору), x64 Rust MSVC с Windows SDK и HIP SDK 7.14.1 (ROCM_PATH/HIP_PATH). Использовать Developer PowerShell или настроенное MSVC окружение. Старые локальные инструменты можно сохранить в work/. Cargo.lock нового workspace создаётся первой сборкой; после проверки его следует закоммитить.
+Нужны запущенный Steam и установленная CS 1.6, отдельный HLDS в `work/cs16/server` с настроенным Metamod и AMX Mod X, LLVM-MinGW x86, x64 Rust MSVC с Windows SDK и HIP SDK 7.14.1. Используйте Developer PowerShell или настроенное MSVC-окружение. `HIP_PATH` и `ROCM_PATH` должны указывать на используемый SDK, а его `bin` должен быть доступен в `PATH`. Сборка использует `Cargo.lock` и `--locked`. Если LLVM-MinGW установлен вне стандартного пути в `work/vision-rust-tools`, передайте путь к `i686-w64-mingw32-gcc.exe` через `-Compiler`.
 
 ```powershell
 .\scripts\Build-Capture.ps1
 .\scripts\Test-Capture.ps1 -GamePath 'C:\path\to\hl.exe' -Frames 100
 .\scripts\Test-Capture.ps1 -GamePath 'C:\path\to\hl.exe' -Frames 100 -VerifyPixels
-````
+```
 
-Обычная проверка не скачивает пиксели через CPU. -VerifyPixels диагностически читает один кадр из HIP для базовой проверки BGRA8. Клиент запускается на локальном сервере (UDP 27033), мост TCP 27034. Не сворачивать окно. Перед тестом закрыть существующий hl.exe. Сборка и live-проверки V2 ещё не выполнены на Windows; пути и команды требуют проверки на целевой машине.
+Обычная проверка передаёт кадры через GPU. `-VerifyPixels` читает один и тот же кадр через D3D12-путь V1 и HIP-путь V2, проверяет альфа-канал и сравнивает хеши всех байтов. Тест использует локальный сервер на UDP 27033, мост на TCP 27034 и временный каталог `work/v2/tmp`. Если скрипт запустил HLDS сам, он завершает его при выходе. Перед тестом закройте существующий `hl.exe`. Во время прогона игровое окно должно продолжать отрисовку в оконном режиме.
 
-Подробнее: [подготовительный этап](docs/M-1.md), [контракт захвата](docs/CAPTURE.md). V1 сохранена в master/codex/ppo-training на коммите d86be603aa3681bb3170692f9ae48f1e8ff22e82.
+Фактические результаты и версии проверенного окружения приведены в [приёмке M−1](docs/M-1.md). V1 сохранена в `master` и `codex/ppo-training` на коммите `d86be603aa3681bb3170692f9ae48f1e8ff22e82`. [Контракт захвата](docs/CAPTURE.md)

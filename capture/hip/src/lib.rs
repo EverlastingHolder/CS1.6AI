@@ -14,7 +14,7 @@ use cubecl_hip_sys::{
     hipExternalMemoryHandleDesc_st__bindgen_ty_1__bindgen_ty_1, hipExternalMemoryHandleType,
     hipExternalMemoryHandleType_enum_hipExternalMemoryHandleTypeD3D12Heap,
     hipExternalMemoryHandleType_enum_hipExternalMemoryHandleTypeD3D12Resource,
-    hipImportExternalMemory, hipMemcpy, hipMemcpyKind_hipMemcpyDeviceToDevice,
+    hipFree, hipImportExternalMemory, hipMemcpy, hipMemcpyKind_hipMemcpyDeviceToDevice,
 };
 
 const PROCESS_DUP_HANDLE: u32 = 0x0040;
@@ -141,14 +141,31 @@ impl ImportedFrame {
         ensure!(status == 0, "HIP synchronization failed: {status}");
         Ok(())
     }
+
+    /// Release the mapped buffer and its imported resource, reporting HIP errors.
+    pub fn close(mut self) -> Result<()> {
+        self.release()
+    }
+
+    fn release(&mut self) -> Result<()> {
+        // Destroying the external object alone leaves the buffer mapped on Windows.
+        if !self.mapped_pointer.is_null() {
+            let status = unsafe { hipFree(self.mapped_pointer) };
+            ensure!(status == 0, "HIP mapped buffer release failed: {status}");
+            self.mapped_pointer = null_mut();
+        }
+        if !self.external_memory.is_null() {
+            let status = unsafe { hipDestroyExternalMemory(self.external_memory) };
+            ensure!(status == 0, "HIP external memory destruction failed: {status}");
+            self.external_memory = null_mut();
+        }
+        Ok(())
+    }
 }
 
 impl Drop for ImportedFrame {
     fn drop(&mut self) {
-        if !self.external_memory.is_null() {
-            // HIP owns the mapping through the imported external-memory object.
-            unsafe { hipDestroyExternalMemory(self.external_memory) };
-        }
+        let _ = self.release();
     }
 }
 

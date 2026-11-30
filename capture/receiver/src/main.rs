@@ -2,6 +2,7 @@
 mod backbuffer_source;
 mod gpu_device;
 mod gpu_preprocess;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
@@ -82,8 +83,9 @@ fn main() -> Result<()> {
     consumer.set_write_timeout(Some(Duration::from_secs(30)))?;
     let mut reader = BufReader::new(consumer.try_clone()?);
     let graphics = GraphicsDevice::open(0)?;
+    let mut verify_pixels = std::env::var_os("CS16_CAPTURE_VERIFY_PIXELS").is_some();
     let mut preprocess = GpuPreprocessor::new_with_frame_interop(
-        &graphics.device, &graphics.queue, WIDTH, HEIGHT, false, true,
+        &graphics.device, &graphics.queue, WIDTH, HEIGHT, verify_pixels, true,
     )?;
     let mut source = BackbufferSource::open(pid, &graphics.device, &graphics.queue)?;
     let _timer = CaptureTimer::start()?;
@@ -132,6 +134,16 @@ fn main() -> Result<()> {
                 write_json_line(&mut consumer, response)?;
                 continue;
             }
+        }
+        if verify_pixels {
+            // Run the V1 D3D12 readback on the same source texture before the HIP export.
+            let reference = preprocess.prepare_center_crop_bgra8(
+                &frame.texture, frame.source_width, frame.source_height,
+            )?;
+            let mut hash = DefaultHasher::new();
+            reference.hash(&mut hash);
+            response["reference_bgra_hash"] = json!(hash.finish());
+            verify_pixels = false;
         }
         preprocess.prepare_center_crop_bgra8_for_hip(&frame.texture, frame.source_width, frame.source_height)?;
         response["hip_sequence"] = json!(frame.sequence);
