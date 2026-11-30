@@ -1,0 +1,132 @@
+﻿[CmdletBinding()]
+param(
+    [ValidateRange(1024, 65535)]
+    [int]$GamePort = 27029,
+    [switch]$Training,
+    [switch]$AimTraining,
+    [ValidateRange(1024, 65535)]
+    [int]$TrainingPort = 27032
+)
+
+$ErrorActionPreference = 'Stop'
+if ($Training -and $AimTraining) {
+    throw 'Select either movement or aim training.'
+}
+if ($AimTraining) {
+    if (-not $PSBoundParameters.ContainsKey('GamePort')) { $GamePort = 27033 }
+    if (-not $PSBoundParameters.ContainsKey('TrainingPort')) { $TrainingPort = 27034 }
+} elseif ($Training -and -not $PSBoundParameters.ContainsKey('GamePort')) {
+    $GamePort = 27031
+}
+$projectPath = Split-Path -Parent $PSScriptRoot
+$serverPath = Join-Path $projectPath 'work/cs16/server'
+$gamePath = Join-Path $serverPath 'cstrike'
+$amxxPath = Join-Path $gamePath 'addons/amxmodx'
+$compiler = Join-Path $amxxPath 'scripting/amxxpc.exe'
+$serverExe = Join-Path $serverPath 'hlds.exe'
+$map = 'cs_counterstrafe'
+$mapSource = Join-Path $PSScriptRoot "карты/$map.bsp"
+foreach ($file in $serverExe, $compiler, $mapSource) {
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+        throw "Required file missing: $file"
+    }
+}
+
+$udpProbe = [Net.Sockets.UdpClient]::new([Net.Sockets.AddressFamily]::InterNetwork)
+try {
+    $udpProbe.Client.ExclusiveAddressUse = $true
+    $udpProbe.Client.Bind([Net.IPEndPoint]::new([Net.IPAddress]::Loopback, $GamePort))
+} catch {
+    throw "UDP port $GamePort is unavailable on 127.0.0.1: $($_.Exception.Message)"
+} finally {
+    $udpProbe.Dispose()
+}
+
+$instanceName = "counterstrafe-$GamePort"
+$instancePath = Join-Path $projectPath "work/cs16/$instanceName"
+$amxxConfig = "addons/amxmodx/configs-$instanceName"
+$configName = "$instanceName.cfg"
+$pluginName = "$instanceName.amxx"
+$pluginSource = if ($AimTraining) {
+    'aim_hall.sma'
+} elseif ($Training) {
+    'counterstrafe_train.sma'
+} else {
+    'counterstrafe.sma'
+}
+$configPath = Join-Path $gamePath $amxxConfig
+$null = New-Item -ItemType Directory -Force -Path $instancePath, $configPath
+
+# AMXX's Windows compiler expects project-relative source and include paths.
+Push-Location -LiteralPath $projectPath
+try {
+    $sourceDirectory = Split-Path -Leaf $PSScriptRoot
+    $compiled = "work/cs16/$instanceName/$pluginName"
+    $compilerArgs = @(
+        "$sourceDirectory/$pluginSource"
+        '-iwork/cs16/server/cstrike/addons/amxmodx/scripting/include'
+        "-o$compiled"
+    )
+    & $compiler @compilerArgs | Out-Host
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $compiled -PathType Leaf)) {
+        throw "Could not compile $pluginSource."
+    }
+    Copy-Item -LiteralPath $compiled -Destination (Join-Path $amxxPath "plugins/$pluginName") -Force
+} finally {
+    Pop-Location
+}
+
+$installedMap = Join-Path $gamePath "maps/$map.bsp"
+if (-not (Test-Path -LiteralPath $installedMap -PathType Leaf) -or
+    (Get-FileHash -LiteralPath $installedMap).Hash -ne (Get-FileHash -LiteralPath $mapSource).Hash) {
+    Copy-Item -LiteralPath $mapSource -Destination $installedMap -Force
+}
+
+Set-Content -LiteralPath (Join-Path $configPath 'core.ini') -Encoding ascii -Value @(
+    "amxx_configsdir $amxxConfig"
+    "amxx_plugins $amxxConfig/plugins.ini"
+)
+Set-Content -LiteralPath (Join-Path $configPath 'plugins.ini') -Encoding ascii -Value $pluginName
+Set-Content -LiteralPath (Join-Path $configPath 'amxx.cfg') -Encoding ascii -Value '// Settings are in the server config.'
+$gameConfig = @(
+    $(if ($AimTraining) { 'hostname "CS 1.6 Aim Hall"' } else { 'hostname "CS 1.6 Counter-strafe"' })
+    'mp_freezetime 0'
+    'mp_autokick 0'
+    'mp_autoteambalance 0'
+    'mp_limitteams 0'
+    'mp_round_infinite 1'
+    'mp_roundrespawn_time -1'
+    'bot_quota 0'
+    'sv_allowdownload 1'
+    'sv_allowupload 0'
+)
+
+if ($Training -or $AimTraining) {
+    $gameConfig += @('mp_auto_join_team 1', 'humans_join_team ct', 'mp_timelimit 0')
+}
+Set-Content -LiteralPath (Join-Path $gamePath $configName) -Encoding ascii -Value $gameConfig
+
+$serverArgs = @(
+    '-console', '-game', 'cstrike', '-nomaster', '-port', "$GamePort"
+    '+ip', '127.0.0.1', '+sv_lan', '1', '+maxplayers', '2'
+    '+localinfo', 'amxx_cfg', "$amxxConfig/core.ini"
+    '+servercfgfile', $configName
+)
+if ($AimTraining) {
+    $serverArgs += @('+localinfo', 'aim_hall_port', "$TrainingPort")
+} elseif ($Training) {
+    $serverArgs += @('+localinfo', 'counterstrafe_train_port', "$TrainingPort")
+}
+$serverArgs += @(
+    '+map', $map
+)
+$processOptions = @{
+    FilePath = $serverExe
+    WorkingDirectory = $serverPath
+    ArgumentList = $serverArgs
+    WindowStyle = 'Hidden'
+    PassThru = $true
+    RedirectStandardOutput = Join-Path $instancePath 'stdout.txt'
+    RedirectStandardError = Join-Path $instancePath 'stderr.txt'
+}
+Start-Process @processOptions

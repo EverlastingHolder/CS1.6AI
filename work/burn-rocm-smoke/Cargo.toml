@@ -1,0 +1,32 @@
+[package]
+name = "burn-rocm-smoke"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+autotune = ["burn/autotune"]
+persistence = ["burn/persistence"]
+fusion = ["burn/fusion", "dep:burn-cubecl"]
+
+[dependencies]
+burn = { version = "=0.22.1", default-features = false, features = ["std", "rocm", "autodiff", "optim", "extension"] }
+burn-cubecl = { version = "=0.22.1", default-features = false, optional = true }
+cubecl = { version = "=0.11.4", default-features = false, features = ["hip"] }
+cubecl-hip-sys = "=7.14.6085002"
+
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[[bin]]
+name = "burn-frame-ppo"
+path = "src/frame_ppo_main.rs"
+
+[patch.crates-io]
+cubecl-environment = { path = "vendor/cubecl-environment" }
+cubecl-hip-sys = { path = "vendor/cubecl-hip-sys" }
+tracel-llvm-bundler = { path = "vendor/tracel-llvm-bundler" }
+
+[profile.release]
+opt-level = 3

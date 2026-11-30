@@ -1,0 +1,10 @@
+[environment]
+name = "batch8"
+path = "local"
+
+[autotune]
+level = "balanced"
+disable_cache = false
+
+[compilation]
+cache = true

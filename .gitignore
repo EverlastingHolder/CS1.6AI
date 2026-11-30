@@ -1,0 +1,12 @@
+/work/*
+!/work/burn-rocm-smoke/
+/work/burn-rocm-smoke/*
+!/work/burn-rocm-smoke/*.ps1
+!/work/burn-rocm-smoke/*.py
+!/work/burn-rocm-smoke/Cargo.toml
+!/work/burn-rocm-smoke/Cargo.lock
+!/work/burn-rocm-smoke/src/
+!/work/burn-rocm-smoke/vendor/
+/work/burn-rocm-smoke/vendor/**/.cargo-ok
+/vision-rust/target/
+__pycache__/
