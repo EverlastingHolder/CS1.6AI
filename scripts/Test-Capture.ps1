@@ -4,6 +4,10 @@ param(
     [ValidateRange(1,100000)][int]$Frames=100,
     [switch]$VerifyPixels, [string]$OutputDirectory, [string]$ProfileDirectory,
     [switch]$VerifyTelemetryPixels, [switch]$TimingMatrix,
+    [ValidateSet('server','client')][string]$ControlMatrix,
+    [ValidateRange(1,8)][int]$ControlRepeats = 6,
+    [ValidateRange(1,360)][int]$DiagnosticYawRate,
+    [ValidateRange(1,360)][int]$DiagnosticPitchRate,
     [ValidateRange(20,240)][int]$DiagnosticFps,
     [ValidateRange(10,1000)][int]$TimingServerTickrate
 )
@@ -28,6 +32,8 @@ $originalTiming = $env:CS16_CAPTURE_TIMING_MATRIX
 $originalDiagnosticFps = $env:CS16_CAPTURE_DIAGNOSTIC_FPS
 $originalClientTiming = $env:CS16_CAPTURE_CLIENT_TIMING
 $originalServerTiming = $env:CS16_CAPTURE_SERVER_TIMING
+$originalControl = $env:CS16_CAPTURE_CONTROL_MATRIX
+$originalCreateMove = $env:CS16_CAPTURE_CLIENT_TIMING_CREATEMOVE
 try {
     $env:CS16_CAPTURE_PROFILE = $null
     $env:CS16_CAPTURE_TELEMETRY_PIXELS = $null
@@ -35,13 +41,28 @@ try {
     $env:CS16_CAPTURE_DIAGNOSTIC_FPS = $null
     $env:CS16_CAPTURE_CLIENT_TIMING = $null
     $env:CS16_CAPTURE_SERVER_TIMING = $null
+    $env:CS16_CAPTURE_CONTROL_MATRIX = $null
+    $env:CS16_CAPTURE_CLIENT_TIMING_CREATEMOVE = $null
+    if ($ControlMatrix -and $TimingMatrix) { throw 'Select one diagnostic matrix.' }
+    $usesTiming = $TimingMatrix -or [bool]$ControlMatrix
     if ($TimingMatrix -and (-not $ProfileDirectory -or $VerifyTelemetryPixels)) {
         throw 'Timing matrix requires -ProfileDirectory and collects its own telemetry pixels.'
     }
-    if ($PSBoundParameters.ContainsKey('TimingServerTickrate') -and -not $TimingMatrix) {
-        throw '-TimingServerTickrate requires -TimingMatrix.'
+    if ($ControlMatrix -and (-not $ProfileDirectory -or $VerifyTelemetryPixels)) {
+        throw 'Control matrix requires -ProfileDirectory and collects its own telemetry pixels.'
+    }
+    if ($PSBoundParameters.ContainsKey('TimingServerTickrate') -and -not $usesTiming) {
+        throw '-TimingServerTickrate requires a diagnostic matrix.'
+    }
+    $hasTurnRates = $PSBoundParameters.ContainsKey('DiagnosticYawRate') -or $PSBoundParameters.ContainsKey('DiagnosticPitchRate')
+    if ($hasTurnRates -and $ControlMatrix -ne 'server') {
+        throw 'Diagnostic turn rates require -ControlMatrix server.'
     }
     if ($TimingMatrix) { $env:CS16_CAPTURE_TIMING_MATRIX = '1' }
+    if ($ControlMatrix) {
+        $env:CS16_CAPTURE_CONTROL_MATRIX = "$ControlRepeats"
+        $env:CS16_CAPTURE_CLIENT_TIMING_CREATEMOVE = '1'
+    }
     if ($PSBoundParameters.ContainsKey('DiagnosticFps')) { $env:CS16_CAPTURE_DIAGNOSTIC_FPS = "$DiagnosticFps" }
     if ($VerifyTelemetryPixels -and -not $ProfileDirectory) { throw 'Telemetry pixel checks require -ProfileDirectory.' }
     if ($ProfileDirectory) {
@@ -52,7 +73,7 @@ try {
         }
         $env:CS16_CAPTURE_PROFILE = Join-Path $profile 'receiver.jsonl'
         if ($VerifyTelemetryPixels) { $env:CS16_CAPTURE_TELEMETRY_PIXELS = '1' }
-        if ($TimingMatrix) {
+        if ($usesTiming) {
             $env:CS16_CAPTURE_CLIENT_TIMING = Join-Path $profile 'timing-client.bin'
             $env:CS16_CAPTURE_SERVER_TIMING = '1'
         }
@@ -61,15 +82,18 @@ try {
     $env:TEMP = (New-Item -ItemType Directory -Force -Path (Join-Path $root 'work/v2/tmp')).FullName
     $env:TMP = $env:TEMP
     $existingServer = Get-NetUDPEndpoint -LocalPort 27033 -ErrorAction SilentlyContinue
-    if ($TimingMatrix -and $existingServer) { throw 'Timing matrix needs its own local server on UDP 27033.' }
+    if ($usesTiming -and $existingServer) { throw 'The diagnostic matrix requires its own local server on UDP 27033.' }
     if (-not $existingServer) {
         $serverOptions = @{ AimTraining = $true }
-        if ($TimingMatrix) {
+        if ($usesTiming) {
             $serverOptions.TimingProbe = $true
             if ($PSBoundParameters.ContainsKey('TimingServerTickrate')) {
                 $serverOptions.TimingServerTickrate = $TimingServerTickrate
             }
         }
+        if ($ControlMatrix -eq 'client') { $serverOptions.DiagnosticClientControl = $true }
+        if ($PSBoundParameters.ContainsKey('DiagnosticYawRate')) { $serverOptions.DiagnosticYawRate = $DiagnosticYawRate }
+        if ($PSBoundParameters.ContainsKey('DiagnosticPitchRate')) { $serverOptions.DiagnosticPitchRate = $DiagnosticPitchRate }
         $server = & (Join-Path $root 'environment/server/Start-Counterstrafe.ps1') @serverOptions
         $deadline = [DateTime]::UtcNow.AddSeconds(15)
         while (-not (Get-NetUDPEndpoint -LocalAddress 127.0.0.1 -LocalPort 27033 -OwningProcess $server.Id -ErrorAction SilentlyContinue)) {
@@ -83,10 +107,13 @@ try {
     if ($VerifyPixels) { $arguments += '--verify-pixels' }
     & (Join-Path $output 'hip-smoke.exe') @arguments
     if ($LASTEXITCODE -ne 0) { throw 'Capture smoke failed.' }
-    if ($TimingMatrix) {
+    if ($usesTiming) {
         Copy-Item -LiteralPath $server.TimingProbeOutputPath -Destination (Join-Path $profile 'timing_server.csv')
         if (-not (Test-Path -LiteralPath $env:CS16_CAPTURE_CLIENT_TIMING -PathType Leaf)) {
             throw 'The client timing probe did not create a trace.'
+        }
+        if ($ControlMatrix) {
+            Copy-Item -LiteralPath (Join-Path $root 'work/cs16/counterstrafe-27033/stdout.txt') -Destination (Join-Path $profile 'server_stdout.txt')
         }
     }
 } finally {
@@ -98,6 +125,8 @@ try {
     $env:CS16_CAPTURE_DIAGNOSTIC_FPS = $originalDiagnosticFps
     $env:CS16_CAPTURE_CLIENT_TIMING = $originalClientTiming
     $env:CS16_CAPTURE_SERVER_TIMING = $originalServerTiming
+    $env:CS16_CAPTURE_CONTROL_MATRIX = $originalControl
+    $env:CS16_CAPTURE_CLIENT_TIMING_CREATEMOVE = $originalCreateMove
     if ($server) {
         if (-not $server.HasExited) { Stop-Process -InputObject $server -Force }
         $server.WaitForExit()

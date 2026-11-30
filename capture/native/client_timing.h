@@ -8,6 +8,7 @@ enum ClientTimingExport {
     CLIENT_TIMING_PROCESS_PLAYER_STATE = 2,
     CLIENT_TIMING_TXFER_LOCAL_OVERRIDES = 4,
     CLIENT_TIMING_POST_RUN_CMD = 8,
+    CLIENT_TIMING_CREATE_MOVE = 16,
 };
 
 enum ClientTimingEvent {
@@ -16,17 +17,21 @@ enum ClientTimingEvent {
     CLIENT_EVENT_TXFER_LOCAL_OVERRIDES = 3,
     CLIENT_EVENT_POST_RUN_CMD = 4,
     CLIENT_EVENT_FRAME_PUBLISHED = 5,
+    CLIENT_EVENT_CREATE_MOVE = 6,
 };
 
 enum ClientTimingHeaderFlags {
     CLIENT_TIMING_FLAG_POST_RUN_CMD_ENABLED = 1,
+    CLIENT_TIMING_FLAG_CREATE_MOVE_ENABLED = 2,
 };
 
 /*
  * Binary v1 log offsets, little-endian x86.
  * Header: 64 bytes. Record: 48 bytes.
  * Record flags carry valid-angle bit 1 for REFDEF and the frame sequence for
- * FRAME_PUBLISHED. Publish time is duplicated in qpc_start and qpc_end.
+ * FRAME_PUBLISHED. CREATE_MOVE uses flags bits 0/1/2 for valid angles, active,
+ * and foreground process respectively; view_angles[2] stores frametime seconds
+ * for that event. Publish time is duplicated in qpc_start and qpc_end.
  */
 void ClientTimingInitialize(void);
 void ClientTimingTryInstall(void);

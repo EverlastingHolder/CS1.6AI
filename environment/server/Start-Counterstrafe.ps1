@@ -7,6 +7,11 @@ param(
     [ValidateRange(1024, 65535)]
     [int]$TrainingPort = 27032,
     [switch]$TimingProbe,
+    [switch]$DiagnosticClientControl,
+    [ValidateRange(1, 1000)]
+    [int]$DiagnosticYawRate = 60,
+    [ValidateRange(1, 1000)]
+    [int]$DiagnosticPitchRate = 16,
     [ValidateRange(10, 1000)]
     [int]$TimingServerTickrate
 )
@@ -26,6 +31,9 @@ if (($TimingProbe -or $PSBoundParameters.ContainsKey('TimingServerTickrate')) -a
 }
 if ($PSBoundParameters.ContainsKey('TimingServerTickrate') -and -not $TimingProbe) {
     throw '-TimingServerTickrate requires -TimingProbe.'
+}
+if ($DiagnosticClientControl -and -not $TimingProbe) {
+    throw '-DiagnosticClientControl requires -TimingProbe.'
 }
 $projectPath = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $serverPath = Join-Path $projectPath 'work/cs16/server'
@@ -136,6 +144,11 @@ if ($AimTraining) {
     $serverArgs += @('+localinfo', 'aim_hall_port', "$TrainingPort")
     if ($TimingProbe) {
 		$serverArgs += @('+localinfo', 'aim_hall_timing_probe', $timingProbeToken)
+        $serverArgs += @('+localinfo', 'aim_hall_diag_yawrate', "$DiagnosticYawRate")
+        $serverArgs += @('+localinfo', 'aim_hall_diag_pitchrate', "$DiagnosticPitchRate")
+        if ($DiagnosticClientControl) {
+            $serverArgs += @('+localinfo', 'aim_hall_diag_client_control', '1')
+        }
     }
 } elseif ($Training) {
     $serverArgs += @('+localinfo', 'counterstrafe_train_port', "$TrainingPort")

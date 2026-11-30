@@ -30,6 +30,8 @@ enum TimingEvent
 	TimingInputRead,
 	TimingParse,
 	TimingStepAccepted,
+	TimingStuffCmdSent,
+	TimingResetTarget,
 	TimingFirstIntegrate,
 	TimingCmdStart,
 	TimingPostThinkAck,
@@ -87,6 +89,10 @@ new Float:g_timingYaw[TIMING_CAPACITY];
 new Float:g_timingPitch[TIMING_CAPACITY];
 new g_outputTimingRequest;
 new bool:g_timingCmdStartMarked;
+new bool:g_diagnosticClientControl;
+new g_diagnosticAction;
+new Float:g_diagnosticYawRate = TURN_RATE;
+new Float:g_diagnosticPitchRate = 16.0;
 
 public plugin_init()
 {
@@ -113,10 +119,29 @@ public plugin_init()
 	g_timingEnabled = timingProbe[0] != 0;
 	if (g_timingEnabled)
 	{
+		new diagnosticControl[8], rateText[16];
+		get_localinfo("aim_hall_diag_client_control", diagnosticControl, charsmax(diagnosticControl));
+		g_diagnosticClientControl = equal(diagnosticControl, "1") != 0;
+		get_localinfo("aim_hall_diag_yawrate", rateText, charsmax(rateText));
+		if (rateText[0])
+		{
+			new rate = str_to_num(rateText);
+			if (rate < 1 || rate > 1000) set_fail_state("aim_hall_diag_yawrate must be 1..1000.");
+			else g_diagnosticYawRate = float(rate);
+		}
+		get_localinfo("aim_hall_diag_pitchrate", rateText, charsmax(rateText));
+		if (rateText[0])
+		{
+			new rate = str_to_num(rateText);
+			if (rate < 1 || rate > 1000) set_fail_state("aim_hall_diag_pitchrate must be 1..1000.");
+			else g_diagnosticPitchRate = float(rate);
+		}
 		copy(g_timingToken, charsmax(g_timingToken), timingProbe);
 		formatex(g_timingPath, charsmax(g_timingPath), "addons/amxmodx/logs/cs16_timing_%s.csv", g_timingToken);
 		server_print("[aim_hall] Timing probe enabled. Dump path: %s", g_timingPath);
 	}
+	if (g_diagnosticClientControl)
+		server_print("[aim_hall] Diagnostic client control enabled; server rates %.0f/%.0f deg/s.", g_diagnosticYawRate, g_diagnosticPitchRate);
 	register_forward(FM_StartFrame, "on_frame");
 	register_forward(FM_CmdStart, "on_command");
 	RegisterHamPlayer(Ham_Player_PostThink, "on_player_postthink", 1);
@@ -126,6 +151,7 @@ public plugin_init()
 
 public plugin_end()
 {
+	release_diagnostic_buttons();
 	if (g_trace)
 		free_tr2(g_trace);
 }
@@ -136,15 +162,34 @@ public client_putinserver(id)
 {
 	if (!is_user_bot(id) && !g_client)
 	{
-		g_client = id;
-		set_task(0.5, "ensure_target");
+		new ip[48];
+		get_user_ip(id, ip, charsmax(ip), 1);
+		if (!g_diagnosticClientControl || equal(ip, "127.0.0.1"))
+		{
+			g_client = id;
+			if (g_diagnosticClientControl)
+			{
+				query_client_cvar(id, "cl_yawspeed", "on_client_cvar_result", 1);
+				server_print("[aim_hall] Diagnostic CVAR_QUERY_SENT cl_yawspeed (read-only).");
+				query_client_cvar(id, "cl_pitchspeed", "on_client_cvar_result", 2);
+				server_print("[aim_hall] Diagnostic CVAR_QUERY_SENT cl_pitchspeed (read-only).");
+			}
+			set_task(0.5, "ensure_target");
+		}
 	}
+}
+
+public on_client_cvar_result(id, const cvar[], const value[], param)
+{
+	if (id == g_client && g_diagnosticClientControl)
+		server_print("[aim_hall] Diagnostic CVAR %s=%s (read-only).", cvar, value);
 }
 
 public client_disconnected(id)
 {
 	if (id == g_client)
 	{
+		release_diagnostic_buttons();
 		g_client = 0;
 		g_action = 0;
 		g_request = RequestNone;
@@ -206,7 +251,8 @@ public on_command(id, command, seed)
 		set_uc(command, UC_ForwardMove, 0.0);
 		set_uc(command, UC_SideMove, 0.0);
 		set_uc(command, UC_UpMove, 0.0);
-		set_uc(command, UC_ViewAngles, g_view);
+		if (!g_diagnosticClientControl)
+			set_uc(command, UC_ViewAngles, g_view);
 		if (g_request == RequestStep || g_request == RequestReset || g_request == RequestAim)
 		{
 			++g_commandSerial;
@@ -238,9 +284,17 @@ public on_player_postthink(id)
 	}
 	if (id != g_client || !is_user_alive(id))
 		return HAM_IGNORED;
-	set_pev(id, pev_v_angle, g_view);
-	set_pev(id, pev_angles, g_view);
-	set_pev(id, pev_fixangle, 1);
+	if (g_diagnosticClientControl)
+	{
+		// Ham post-hook: read the server-applied view angle after GoldSrc consumes the client usercmd.
+		pev(id, pev_v_angle, g_view);
+	}
+	else
+	{
+		set_pev(id, pev_v_angle, g_view);
+		set_pev(id, pev_angles, g_view);
+		set_pev(id, pev_fixangle, 1);
+	}
 	if (g_timingEnabled)
 		timing_mark(TimingPostThinkApplied);
 	set_pev(id, pev_velocity, Float:{0.0, 0.0, 0.0});
@@ -326,15 +380,15 @@ public on_frame()
 	if (g_lastFrameTime > 0.0)
 	{
 		new Float:dt = now - g_lastFrameTime;
-		if (dt > 0.0 && dt < 0.1 && g_action)
+		if (!g_diagnosticClientControl && dt > 0.0 && dt < 0.1 && g_action)
 		{
 			new Float:scale = (g_action >= 5) ? 0.70710678 : 1.0;
-			new Float:yawRate = g_reportMiss ? 16.0 : TURN_RATE;
+			new Float:yawRate = g_reportMiss ? g_diagnosticPitchRate : g_diagnosticYawRate;
 			if (g_action == 1 || g_action == 5 || g_action == 7)
 				g_view[1] += yawRate * scale * dt;
 			if (g_action == 2 || g_action == 6 || g_action == 8)
 				g_view[1] -= yawRate * scale * dt;
-			new Float:pitchRate = g_headMode ? 16.0 : TURN_RATE;
+			new Float:pitchRate = g_headMode ? g_diagnosticPitchRate : g_diagnosticYawRate;
 			if (g_action == 3 || g_action == 5 || g_action == 6)
 				g_view[0] -= pitchRate * scale * dt;
 			if (g_action == 4 || g_action == 7 || g_action == 8)
@@ -392,6 +446,7 @@ open_bridge(Float:now)
 }
 close_bridge()
 {
+	release_diagnostic_buttons();
 	if (g_socket != -1)
 		socket_close(g_socket);
 	g_socket = -1;
@@ -481,6 +536,7 @@ bool:handle_input()
 		if (scenario < 0 || scenario > 12 || !g_client || !is_user_alive(g_client) || !g_target || !is_user_alive(g_target))
 			return false;
 		g_scenario = scenario;
+		release_diagnostic_buttons();
 		g_headMode = false;
 		g_reportMiss = false;
 		g_customResetView = false;
@@ -507,6 +563,7 @@ bool:handle_input()
 			}
 		}
 		g_scenario = scenario;
+		release_diagnostic_buttons();
 		g_headMode = true;
 		g_reportMiss = reportMiss;
 		g_request = RequestReset;
@@ -516,14 +573,16 @@ bool:handle_input()
 	if (equal(command, "STEP") && fields == 2)
 	{
 		new action = str_to_num(first);
-		if (action < 0 || action > 8 || !g_client || !is_user_alive(g_client) || !g_target || !is_user_alive(g_target))
+		if (action < 0 || action > (g_diagnosticClientControl ? 4 : 8) || !g_client || !is_user_alive(g_client) || !g_target || !is_user_alive(g_target))
 			return false;
 		g_action = action;
 		if (g_timingEnabled)
 		{
 			timing_mark(TimingStepAccepted);
-			g_timingFirstIntegratePending = action != 0;
+			g_timingFirstIntegratePending = !g_diagnosticClientControl && action != 0;
 		}
+		if (g_diagnosticClientControl)
+			set_diagnostic_action(action);
 		g_request = RequestStep;
 		g_pendingCommandSerial = g_commandSerial;
 		g_commandSeen = false;
@@ -552,6 +611,67 @@ bool:handle_input()
 		return true;
 	}
 	return false;
+}
+
+set_diagnostic_action(action)
+{
+	if (!g_diagnosticClientControl || !g_client || !is_user_connected(g_client)
+		|| action < 0 || action > 4 || action == g_diagnosticAction)
+		return;
+	if (g_diagnosticAction)
+		diagnostic_button_command(g_diagnosticAction, false);
+	if (action)
+		diagnostic_button_command(action, true);
+	g_diagnosticAction = action;
+}
+
+release_diagnostic_buttons()
+{
+	if (!g_diagnosticClientControl || !g_client || !is_user_connected(g_client))
+	{
+		g_diagnosticAction = 0;
+		return;
+	}
+	// Fixed allowlist: release every diagnostic key on reset, bridge close, disconnect, or plugin unload.
+	client_cmd(g_client, "-left");
+	timing_mark_client_command(5);
+	client_cmd(g_client, "-right");
+	timing_mark_client_command(6);
+	client_cmd(g_client, "-lookup");
+	timing_mark_client_command(7);
+	client_cmd(g_client, "-lookdown");
+	timing_mark_client_command(8);
+	g_diagnosticAction = 0;
+}
+
+diagnostic_button_command(action, bool:pressed)
+{
+	if (!g_diagnosticClientControl || !g_client || !is_user_connected(g_client))
+		return;
+	new code = action + (pressed ? 0 : 4);
+	switch (code)
+	{
+		case 1: client_cmd(g_client, "+left");
+		case 2: client_cmd(g_client, "+right");
+		case 3: client_cmd(g_client, "+lookup");
+		case 4: client_cmd(g_client, "+lookdown");
+		case 5: client_cmd(g_client, "-left");
+		case 6: client_cmd(g_client, "-right");
+		case 7: client_cmd(g_client, "-lookup");
+		case 8: client_cmd(g_client, "-lookdown");
+		default: return;
+	}
+	timing_mark_client_command(code);
+}
+
+timing_mark_client_command(actionCode)
+{
+	if (!g_timingEnabled)
+		return;
+	new previousAction = g_action;
+	g_action = actionCode;
+	timing_mark(TimingStuffCmdSent);
+	g_action = previousAction;
 }
 
 start_reset()
@@ -586,6 +706,8 @@ start_reset()
 	}
 	g_customResetView = false;
 	g_view[2] = 0.0;
+	if (g_timingEnabled)
+		timing_mark(TimingResetTarget);
 	set_pev(g_client, pev_v_angle, g_view);
 	set_pev(g_client, pev_angles, g_view);
 	set_pev(g_client, pev_fixangle, 1);
@@ -765,6 +887,8 @@ timing_event_name(TimingEvent:event, output[], length)
 		case TimingInputRead: copy(output, length, "INPUT_READ");
 		case TimingParse: copy(output, length, "PARSE");
 		case TimingStepAccepted: copy(output, length, "STEP_ACCEPTED");
+		case TimingStuffCmdSent: copy(output, length, "STUFF_CMD_SENT");
+		case TimingResetTarget: copy(output, length, "RESET_TARGET");
 		case TimingFirstIntegrate: copy(output, length, "FIRST_INTEGRATE");
 		case TimingCmdStart: copy(output, length, "CMDSTART");
 		case TimingPostThinkAck: copy(output, length, "POSTTHINK_ACK");

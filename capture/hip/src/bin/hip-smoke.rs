@@ -1,4 +1,6 @@
 //! Diagnostic consumer, not an agent. The default path never downloads pixels.
+#[path = "hip-smoke/control_probe.rs"]
+mod control_probe;
 use anyhow::{Context, Result, ensure};
 use capture_hip::ImportedFrame;
 use cubecl_hip_sys::{hipSetDevice, hipMalloc, hipFree, hipMemcpy, hipMemcpyKind_hipMemcpyDeviceToHost};
@@ -220,7 +222,18 @@ fn main() -> Result<()> {
     let profile_path=std::env::var_os("CS16_CAPTURE_PROFILE").map(std::path::PathBuf::from);
     let telemetry_pixels = std::env::var_os("CS16_CAPTURE_TELEMETRY_PIXELS").is_some();
     let timing_matrix = std::env::var_os("CS16_CAPTURE_TIMING_MATRIX").is_some();
+    let control_repeats = match std::env::var("CS16_CAPTURE_CONTROL_MATRIX") {
+        Ok(value) => {
+            let repeats: usize = value.parse().context("invalid control trial count")?;
+            ensure!((1..=8).contains(&repeats), "invalid control trial count");
+            Some(repeats)
+        }
+        Err(std::env::VarError::NotPresent) => None,
+        Err(error) => return Err(error.into()),
+    };
     ensure!(!telemetry_pixels || profile_path.is_some(), "telemetry pixels require profiling");
+    ensure!(control_repeats.is_none() || (profile_path.is_some() && !timing_matrix && !telemetry_pixels && !verify),
+        "control matrix requires profiling and its own pixel checks");
     ensure!(!timing_matrix || (profile_path.is_some() && !telemetry_pixels && !verify),
         "timing matrix requires profiling and its own pixel checks");
     let mut trace=Trace { rows: Vec::new(), enabled: profile_path.is_some(), phase: "performance" };
@@ -266,12 +279,17 @@ fn main() -> Result<()> {
     }
     let measurement_seconds = started.elapsed().as_secs_f64();
     let mut telemetry_images = Vec::new();
-    if timing_matrix {
+    if timing_matrix || control_repeats.is_some() {
         let width = usize::try_from(number(&ready, "width")?)?;
-        TimingProbe {
+        let mut probe = TimingProbe {
             trace: &mut trace, reader: &mut reader, imported: &imported,
             destination: &destination, bytes, width, last_sequence: &mut last_sequence,
-        }.run(&mut telemetry_images)?;
+        };
+        if let Some(repeats) = control_repeats {
+            control_probe::run(&mut probe, repeats, &mut telemetry_images)?;
+        } else {
+            probe.run(&mut telemetry_images)?;
+        }
     } else if trace.enabled {
         // Keep command changes out of the throughput scenario.
         trace.phase = "telemetry";
@@ -295,14 +313,14 @@ fn main() -> Result<()> {
     }
     drop(destination);
     imported.close()?;
-    if timing_matrix && std::env::var_os("CS16_CAPTURE_SERVER_TIMING").is_some() {
+    if (timing_matrix || control_repeats.is_some()) && std::env::var_os("CS16_CAPTURE_SERVER_TIMING").is_some() {
         trace.phase = "timing-shutdown";
         trace.request(&mut reader, "STATE TIMINGDUMP")?;
     }
     ensure!(trace.request(&mut reader,"QUIT")?["ok"]==true,"quit not acknowledged");
     if let Some(path) = profile_path {
         trace.save(&path.with_file_name("consumer.jsonl"))?;
-        if telemetry_pixels || timing_matrix {
+        if telemetry_pixels || timing_matrix || control_repeats.is_some() {
             std::fs::write(path.with_file_name("telemetry-luma.bin"), telemetry_images)?;
         }
     }

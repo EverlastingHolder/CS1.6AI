@@ -56,14 +56,30 @@ typedef struct RefParamsPrefix {
     float viewangles[3];
 } RefParamsPrefix;
 
+/* Valve common/usercmd.h: short lerp_msec, byte msec, then aligned vec3_t viewangles. */
+typedef struct UserCmdPrefix {
+    short lerp_msec;
+    BYTE msec;
+    float viewangles[3];
+} UserCmdPrefix;
+
 _Static_assert(offsetof(RefParamsPrefix, viewangles) == 12,
                "Valve ref_params viewangles prefix layout");
+_Static_assert(offsetof(UserCmdPrefix, viewangles) == 4,
+               "Valve usercmd viewangles prefix layout");
 
 typedef void (__cdecl *CalcRefdefFn)(RefParamsPrefix *params);
 typedef void (__cdecl *ProcessPlayerStateFn)(void *destination, const void *source);
 typedef void (__cdecl *TransferLocalOverridesFn)(void *state, const void *client);
 typedef void (__cdecl *PostRunCmdFn)(void *from, void *to, void *command,
                                      int runfuncs, double time, unsigned int random_seed);
+typedef void (__cdecl *CreateMoveFn)(float frametime, UserCmdPrefix *command, int active);
+
+enum CreateMoveRecordFlags {
+    CLIENT_RECORD_CREATE_MOVE_VALID_ANGLES = 1,
+    CLIENT_RECORD_CREATE_MOVE_ACTIVE = 2,
+    CLIENT_RECORD_CREATE_MOVE_FOREGROUND = 4,
+};
 
 typedef struct ClientTimingState {
     HANDLE file;
@@ -78,11 +94,14 @@ typedef struct ClientTimingState {
     volatile LONG process_state_state;
     volatile LONG transfer_state;
     volatile LONG post_run_cmd_state;
+    volatile LONG create_move_state;
     BOOL post_run_cmd_enabled;
+    BOOL create_move_enabled;
     CalcRefdefFn original_refdef;
     ProcessPlayerStateFn original_process_state;
     TransferLocalOverridesFn original_transfer;
     PostRunCmdFn original_post_run_cmd;
+    CreateMoveFn original_create_move;
 } ClientTimingState;
 
 static ClientTimingState g_client_timing = {0};
@@ -214,6 +233,38 @@ static void __cdecl hooked_post_run_cmd(void *from, void *to, void *command,
     record_event(CLIENT_EVENT_POST_RUN_CMD, started, qpc_now(), 0, NULL);
 }
 
+static void __cdecl hooked_create_move(float frametime, UserCmdPrefix *command, int active)
+{
+    LONGLONG started;
+    LONGLONG ended;
+    float values[3] = {0.0f, 0.0f, frametime};
+    DWORD flags = 0;
+    HWND foreground;
+    DWORD foreground_process = 0;
+
+    if (InterlockedCompareExchange(&g_client_timing.flushed, 0, 0) != 0) {
+        if (g_client_timing.original_create_move != NULL)
+            g_client_timing.original_create_move(frametime, command, active);
+        return;
+    }
+    started = qpc_now();
+    if (g_client_timing.original_create_move != NULL)
+        g_client_timing.original_create_move(frametime, command, active);
+    ended = qpc_now();
+
+    if (active) flags |= CLIENT_RECORD_CREATE_MOVE_ACTIVE;
+    if (command != NULL) {
+        values[0] = command->viewangles[0];
+        values[1] = command->viewangles[1];
+        flags |= CLIENT_RECORD_CREATE_MOVE_VALID_ANGLES;
+    }
+    foreground = GetForegroundWindow();
+    if (foreground != NULL) GetWindowThreadProcessId(foreground, &foreground_process);
+    if (foreground_process == GetCurrentProcessId())
+        flags |= CLIENT_RECORD_CREATE_MOVE_FOREGROUND;
+    record_event(CLIENT_EVENT_CREATE_MOVE, started, ended, flags, values);
+}
+
 static void install_callback(HMODULE client, const char *name, LPVOID detour,
                              volatile LONG *state, LPVOID *original, LONG flag)
 {
@@ -252,6 +303,8 @@ void ClientTimingInitialize(void)
     BYTE *view;
     DWORD post_run_cmd_length;
     WCHAR post_run_cmd[8];
+    DWORD create_move_length;
+    WCHAR create_move[8];
 
     if (InterlockedCompareExchange(&g_client_timing.initialized, 1, 0) != 0) return;
     path_length = GetEnvironmentVariableW(L"CS16_CAPTURE_CLIENT_TIMING", path, ARRAYSIZE(path));
@@ -314,6 +367,13 @@ void ClientTimingInitialize(void)
     if (g_client_timing.post_run_cmd_enabled) {
         g_client_timing.header->flags |= CLIENT_TIMING_FLAG_POST_RUN_CMD_ENABLED;
     }
+    create_move_length = GetEnvironmentVariableW(
+        L"CS16_CAPTURE_CLIENT_TIMING_CREATEMOVE", create_move, ARRAYSIZE(create_move));
+    g_client_timing.create_move_enabled =
+        create_move_length > 0 && create_move_length < ARRAYSIZE(create_move) &&
+        (create_move[0] == L'1' || create_move[0] == L'y' || create_move[0] == L'Y');
+    if (g_client_timing.create_move_enabled)
+        g_client_timing.header->flags |= CLIENT_TIMING_FLAG_CREATE_MOVE_ENABLED;
     InterlockedExchange(&g_client_timing.initialized, 2);
 }
 
@@ -345,6 +405,12 @@ void ClientTimingTryInstall(void)
                          &g_client_timing.post_run_cmd_state,
                          (LPVOID *)&g_client_timing.original_post_run_cmd,
                          CLIENT_TIMING_POST_RUN_CMD);
+    }
+    if (g_client_timing.create_move_enabled) {
+        install_callback(client, "CL_CreateMove", (LPVOID)hooked_create_move,
+                         &g_client_timing.create_move_state,
+                         (LPVOID *)&g_client_timing.original_create_move,
+                         CLIENT_TIMING_CREATE_MOVE);
     }
 }
 
