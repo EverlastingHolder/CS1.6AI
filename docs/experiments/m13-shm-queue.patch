@@ -1,0 +1,48 @@
+diff --git a/capture/native/shm_input_client.c b/capture/native/shm_input_client.c
+index 4ee289c..976b364 100644
+--- a/capture/native/shm_input_client.c
++++ b/capture/native/shm_input_client.c
+@@ -46,0 +47,3 @@ typedef struct ShmInputState {
++    char poll_name[40];
++    int64_t poll_queued_qpc;
++    BOOL queue_poll_disabled;
+@@ -178,0 +182,9 @@ static BOOL validate_header(Cs16ShmHeader *header, uint64_t session)
++static void poll_mailbox(void);
++
++static void __cdecl poll_callback(void)
++{
++    if (g_shm.queue_poll_disabled) return;
++    g_shm.poll_queued_qpc = 0;
++    poll_mailbox();
++}
++
+@@ -228,0 +241,2 @@ BOOL ShmInputInitialize(void)
++    _snprintf(g_shm.poll_name, sizeof(g_shm.poll_name), "cs16_poll_%016llx",
++              (unsigned long long)session);
+@@ -234 +248,2 @@ BOOL ShmInputInitialize(void)
+-    if (g_shm.add_command(g_shm.marker_name, marker_callback) == 0) {
++    if (g_shm.add_command(g_shm.marker_name, marker_callback) == 0 ||
++        g_shm.add_command(g_shm.poll_name, poll_callback) == 0) {
+@@ -253,0 +269,22 @@ void ShmInputPoll(void)
++{
++    char command[48];
++    if (!ShmInputEnabled() || g_shm.failed) return;
++    if (g_shm.queue_poll_disabled) {
++        poll_mailbox();
++        return;
++    }
++    int64_t now = qpc_now();
++    if (g_shm.poll_queued_qpc != 0) {
++        if (!expired(now, g_shm.poll_queued_qpc) &&
++            (g_shm.held_mask == 0 || !expired(now, g_shm.last_publish_qpc))) return;
++        /* A discarded/stalled poll must not disable the original watchdog. */
++        g_shm.queue_poll_disabled = TRUE;
++        poll_mailbox();
++        return;
++    }
++    _snprintf(command, sizeof(command), "%s\n", g_shm.poll_name);
++    g_shm.poll_queued_qpc = now;
++    g_shm.client_cmd(command);
++}
++
++static void poll_mailbox(void)
