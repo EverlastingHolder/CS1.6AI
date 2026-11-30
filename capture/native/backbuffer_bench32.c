@@ -12,6 +12,7 @@
 #include <wchar.h>
 #include <stdlib.h>
 #include "backbuffer_protocol.h"
+#include "shm_sdk_bootstrap.h"
 
 typedef LRESULT (CALLBACK *BackbufferGetMessageFn)(int, WPARAM, LPARAM);
 
@@ -342,6 +343,11 @@ int wmain(int argc, wchar_t **argv) {
     BOOL background_mode = FALSE, keep_game_open = FALSE;
     HANDLE profile_mapping = NULL;
     wchar_t mapping_name[128], mutex_name[160];
+    HANDLE input_bootstrap_mapping = NULL;
+    ShmSdkBootstrap *input_bootstrap = NULL;
+    BOOL input_shm_mode = FALSE;
+    uint64_t input_session = 0;
+    wchar_t input_client_dll[32768];
 
     ZeroMemory(&gpu_receiver, sizeof(gpu_receiver));
     if (argc == 2 && argv[1][0] == L'-') { usage(); return 2; }
@@ -380,6 +386,26 @@ int wmain(int argc, wchar_t **argv) {
     wchar_t *last_slash = wcsrchr(cwd, L'\\');
     if (!last_slash) { fwprintf(stderr, L"Could not derive hl.exe working directory.\n"); return 2; }
     *last_slash = 0;
+    {
+        wchar_t session_text[32];
+        DWORD session_length = hip_mode ? GetEnvironmentVariableW(L"CS16_CAPTURE_SHM_SESSION", session_text, ARRAYSIZE(session_text)) : 0;
+        if (session_length) {
+            input_session = 0;
+            for (DWORD i = 0; i < 16 && i < session_length; ++i) {
+                unsigned digit = session_text[i] <= L'9' ? (unsigned)(session_text[i] - L'0') :
+                                 (unsigned)(session_text[i] - L'a' + 10);
+                input_session = (input_session << 4) | digit;
+            }
+            if (session_length != 16 || wcsspn(session_text, L"0123456789abcdef") != 16 || input_session == 0) {
+                fwprintf(stderr, L"CS16_CAPTURE_SHM_SESSION must contain 16 lowercase hexadecimal digits and be nonzero.\n"); return 2;
+            }
+            if (!make_sibling_path(input_client_dll, ARRAYSIZE(input_client_dll), hl_path, L"cstrike\\cl_dlls\\client.dll") ||
+                GetFileAttributesW(input_client_dll) == INVALID_FILE_ATTRIBUTES) {
+                fwprintf(stderr, L"Could not find cstrike\\cl_dlls\\client.dll beside the selected hl.exe.\n"); return 2;
+            }
+            input_shm_mode = TRUE;
+        }
+    }
     if (swprintf_s(command_line, ARRAYSIZE(command_line), L"\"%ls\" -steam -game cstrike -insecure -windowed -w %d -h %d +fps_override 1 +fps_max 240 +gl_vsync 0 +connect 127.0.0.1:27033",
                    hl_path, hip_mode ? 2560 : 1280, hip_mode ? 1440 : 720) < 0) {
         fwprintf(stderr, L"Could not build hl.exe command line.\n"); return 1;
@@ -403,8 +429,11 @@ int wmain(int argc, wchar_t **argv) {
     }
     ZeroMemory(&pi, sizeof(pi));
     ZeroMemory(&window_state, sizeof(window_state));
-    if (!CreateProcessW(hl_path, command_line, NULL, NULL, FALSE, CREATE_SUSPENDED,
-                        NULL, cwd, &si, &pi)) {
+    if (input_shm_mode) {
+        if (!shm_sdk_create_and_bootstrap(hl_path, command_line, cwd, &si, input_client_dll,
+                                          input_session, &pi, &input_bootstrap_mapping, &input_bootstrap)) return 1;
+    } else if (!CreateProcessW(hl_path, command_line, NULL, NULL, FALSE, CREATE_SUSPENDED,
+                              NULL, cwd, &si, &pi)) {
         print_win_error(L"CreateProcessW(hl.exe)", GetLastError()); return 1;
     }
     if (background_mode || keep_game_open) {
@@ -439,7 +468,7 @@ int wmain(int argc, wchar_t **argv) {
         goto cleanup;
     }
     InterlockedExchange(&header->enabled, 1);
-    if (ResumeThread(pi.hThread) == (DWORD)-1) { print_win_error(L"ResumeThread(hl.exe)", GetLastError()); goto cleanup; }
+    if (!input_shm_mode && ResumeThread(pi.hThread) == (DWORD)-1) { print_win_error(L"ResumeThread(hl.exe)", GetLastError()); goto cleanup; }
     CloseHandle(pi.hThread); pi.hThread = NULL;
 
     ZeroMemory(&window_state, sizeof(window_state)); window_state.pid = pi.dwProcessId;
@@ -767,6 +796,8 @@ cleanup:
     }
     if (private_pixels) free(private_pixels);
     if (header) UnmapViewOfFile(header);
+    if (input_bootstrap) UnmapViewOfFile(input_bootstrap);
+    if (input_bootstrap_mapping) CloseHandle(input_bootstrap_mapping);
     if (mutex) CloseHandle(mutex);
     if (mapping) CloseHandle(mapping);
     if (profile_mapping) CloseHandle(profile_mapping);

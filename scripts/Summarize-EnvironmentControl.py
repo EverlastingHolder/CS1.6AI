@@ -162,11 +162,13 @@ def summarize(directory, expected_mode):
     command_times = [event[0] for event in commands]
     camera_times = {thread: [row[0] for row in rows] for thread, rows in camera.items()}
     steps, reset_targets, server_period, epoch = server_trace(directory / "timing_server.csv", pairs, ms)
-    direct = expected_mode == "direct"
+    direct = expected_mode in ("direct", "shm")
     timing_key = "local_input" if direct else "action"
     if direct:
         require(all(pairs[i][0]["command"] == "STATE STEP 0" for i in steps),
                 "direct matrix sent action STEP to HLDS")
+    shared = shared_trace(directory, hz) if expected_mode == "shm" else None
+    shared_ticks = [row["publish_qpc"] for row in shared["commands"]] if shared else []
     pixels = memoryview((directory / "telemetry-luma.bin").read_bytes())
     trials = defaultdict(lambda: defaultdict(list))
     resets = {}
@@ -242,7 +244,23 @@ def summarize(directory, expected_mode):
             if old_sign and not prior_motion:
                 count["prior_direction_unresolved"] += 1
             result["duration_ms"].append(ms(finish - start))
-            result["file_publish_ms" if direct else "ack_ms"].append(ms(ack - start))
+            result["local_publish_ms" if shared else "file_publish_ms" if direct else "ack_ms"].append(ms(ack - start))
+            shared_ack = None
+            if shared:
+                position = bisect_left(shared_ticks, start)
+                require(position < len(shared_ticks) and shared_ticks[position] <= ack,
+                        "missing publication for command change")
+                seq = shared["commands"][position]["seq"]
+                if read := shared["read"].get(seq):
+                    result["send_to_read_ms"].append(ms(read["read_qpc"] - start))
+                else:
+                    count["missing_read_ack"] += 1
+                shared_ack = shared["applied"].get(seq)
+                if shared_ack:
+                    result["send_to_apply_ms"].append(ms(shared_ack["apply_qpc"] - start))
+                    result["read_to_apply_ms"].append(ms(shared_ack["apply_qpc"] - shared_ack["read_qpc"]))
+                else:
+                    count["missing_input_ack"] += 1
             result["first_frame_ms"].append(ms(first["ready"] - start))
             accepted = step.get("STEP_ACCEPTED")
             if accepted:
@@ -269,6 +287,8 @@ def summarize(directory, expected_mode):
             for metric, tick in (("usercmd_effect_ms", move_effect), ("camera_effect_ms", camera_effect)):
                 if tick is not None:
                     result[metric].append(ms(tick - start))
+                    if shared_ack and tick >= shared_ack["apply_qpc"]:
+                        result["apply_to_" + metric].append(ms(tick - shared_ack["apply_qpc"]))
             result["camera_displacement_deg"].append(
                 angle_delta(frames[-1][4][axis_index], previous[4][axis_index]) * (sign or 1))
             if sign and camera_effect is not None:
@@ -281,7 +301,7 @@ def summarize(directory, expected_mode):
                 visual_sign = sign if axis == "yaw" else -sign
                 reference = previous[-1]
                 reference_camera = previous[4]
-                for j, (_, c, _, _, cam, image) in enumerate(frames):
+                for j, (_, c, _, frame, cam, image) in enumerate(frames):
                     if cam[0] >= start:
                         shift = picture_shift(reference, image, axis)
                         camera_step = sign * angle_delta(cam[axis_index], reference_camera[axis_index])
@@ -294,6 +314,10 @@ def summarize(directory, expected_mode):
                                   else "first_visual_unresolved"] += 1
                         if matched:
                             result["visual_effect_ms"].append(ms(c["ready"] - start))
+                            result["visible_camera_to_capture_ms"].append(ms(frame["native"][0] - cam[0]))
+                            result["visible_capture_to_publication_ms"].append(ms(c["ready"] - frame["native"][0]))
+                            if shared_ack and cam[0] >= shared_ack["apply_qpc"]:
+                                result["apply_to_visual_publication_ms"].append(ms(c["ready"] - shared_ack["apply_qpc"]))
                             break
                     reference = image
                     reference_camera = cam
@@ -326,6 +350,7 @@ def summarize(directory, expected_mode):
     swaps = last_captured["swap"] - first_captured["swap"] + 1
     return {
         "mode": expected_mode,
+        **({"shared_input": shared["summary"]} if shared else {}),
         "pid": pid, "trials": len(trials), "trials_rejected_at_reset": rejected,
         "reset_acks_off_target": reset_ack_diff,
         "observed_swap_fps": (last_publish["swap"] - first_publish["swap"]) * 1000
@@ -346,11 +371,65 @@ def summarize(directory, expected_mode):
     }
 
 
-def summarize_movement(directory):
+def shared_trace(directory, hz):
+    """Join transport events by the monotonic sequence, excluding watchdog releases."""
+    payload = json.loads((directory / "shm-input.json").read_text(encoding="utf-8"))
+    commands, records = payload["commands"], payload["acks"]
+    by_seq = {row["seq"]: row for row in commands}
+    require(list(by_seq) == sorted(set(by_seq)) and len(by_seq) == len(commands),
+            "shared-memory publications must be strictly increasing")
+    require(all(row["flags"] in (1, 2, 4, 8, 16, 32) for row in records), "unknown SHM acknowledgement flags")
+    applied, read = {}, {}
+    releases = defaultdict(list)
+    for row in records:
+        published = by_seq.get(row["seq"])
+        require(published and row["generation"] == published["generation"]
+                and row["publish_qpc"] == published["publish_qpc"], "unmatched SHM acknowledgement")
+        require(row["publish_qpc"] <= row["read_qpc"], "invalid SHM read QPC")
+        if row["flags"] == 8:
+            require(row["apply_qpc"] == 0 and row["seq"] not in read
+                    and row["mask"] == published["mask"], "invalid independent read acknowledgement")
+            read[row["seq"]] = row
+            continue
+        require(row["apply_qpc"] == 0 or row["read_qpc"] <= row["apply_qpc"], "invalid SHM apply QPC")
+        if row["flags"] == 1:
+            require(row["seq"] in read and row["read_qpc"] == read[row["seq"]]["read_qpc"]
+                    and row["apply_qpc"] != 0, "application ACK without matching read")
+            require(row["seq"] not in applied and row["mask"] == published["mask"],
+                    "duplicate or mismatched application ACK")
+            applied[row["seq"]] = row
+        elif row["flags"] in (2, 16, 32):
+            require(row["mask"] == 0, "fail-safe queued nonneutral input")
+            releases[{2: "watchdog", 16: "generation", 32: "abandoned_mutex"}[row["flags"]]].append(row)
+    ms = lambda ticks: ticks * 1000 / hz
+    changed = [row["seq"] for i, row in enumerate(commands)
+               if i == 0 or any(row[key] != commands[i - 1][key] for key in ("mask", "generation"))]
+    summary = {
+        "published": len(commands), "read": len(read), "applied": len(applied),
+        "changed_published": len(changed), "changed_read": sum(seq in read for seq in changed),
+        "changed_applied": sum(seq in applied for seq in changed),
+        "without_read_ack": sorted(set(by_seq) - set(read)),
+        "read_without_apply_ack": sorted(set(read) - set(applied)),
+        "without_apply_ack": sorted(set(by_seq) - set(applied)),
+        "counters": {key: payload[key] for key in ("polls", "timeouts", "skipped", "applied_mask", "lost_acks", "status")},
+        "publish_to_read_ms": stats([ms(row["read_qpc"] - row["publish_qpc"]) for row in read.values()]),
+        "read_to_apply_ms": stats([ms(row["apply_qpc"] - row["read_qpc"]) for row in applied.values()]),
+        "publish_to_apply_ms": stats([ms(row["apply_qpc"] - row["publish_qpc"]) for row in applied.values()]),
+        "changed_publish_to_apply_ms": stats([ms(applied[seq]["apply_qpc"] - applied[seq]["publish_qpc"])
+                                              for seq in changed if seq in applied]),
+        "lease_release_ms": stats([ms(row["apply_qpc"] - row["publish_qpc"])
+                                   for row in releases["watchdog"] if row["apply_qpc"]]),
+        "release_events": dict(releases),
+    }
+    return {"commands": commands, "read": read, "applied": applied, "summary": summary}
+
+
+def summarize_movement(directory, shared=False):
     header, *consumer = read_jsonl(directory / "consumer.jsonl")
     pairs = list(zip(consumer, read_jsonl(directory / "receiver.jsonl"), strict=True))
     hz = header["qpc_hz"]
     ms = lambda ticks: ticks * 1000 / hz
+    shared = shared_trace(directory, hz) if shared else None
     pid, angles, _, _, commands = client_trace(directory / "timing-client.bin", hz)
     require(commands, "movement logger did not record valid active usercmd")
     steps, _, period, epoch = server_trace(directory / "timing_server.csv", pairs, ms)
@@ -370,19 +449,34 @@ def summarize_movement(directory):
     result = {}
     starts = [(label, rows[0][1]["local_input"][0] or rows[0][0]["send"])
               for label, rows in phases.items()]
-    starts.append(("", phases["final_stop"][-1][0]["hip"][-1]))
+    starts.append(("", next(reversed(phases.values()))[-1][0]["hip"][-1]))
     for (phase, begin), (_, end) in zip(starts, starts[1:]):
         rows = [row for row in commands if begin <= row[0] < end]
         positions = [row for row in server if ms(begin) <= row[0] < ms(end)]
         views = [row for row in angles if begin <= row[0] < end]
         publications = [r["local_input"][1] for _, r in phases[phase] if r["local_input"][1]]
+        stop = {}
+        if phase in ("stop", "final_stop") and publications:
+            neutral = next((row for row in rows if all(abs(x) <= 1 for x in row[1:4])), None)
+            if shared:
+                release = next((row for row in shared["commands"]
+                                if begin <= row["publish_qpc"] <= publications[0] and row["mask"] == 0), None)
+                if release is not None:
+                    applied = shared["applied"].get(release["seq"])
+                    start = release["publish_qpc"]
+                    stop["publish_to_neutral_ack_ms"] = ms(applied["apply_qpc"] - start) if applied else None
+                    stop["publish_to_neutral_usercmd_ms"] = ms(neutral[0] - start) if neutral else None
+            elif neutral:
+                stop["send_to_first_neutral_usercmd_ms"] = ms(neutral[0] - begin)
         result[phase] = {
+            **stop,
             "qpc": [begin, end],
             "duration_ms": ms(end - begin), "usercmds": len(rows), "game_position_samples": len(positions),
             "local_publications": len(publications), "last_local_publication_qpc": max(publications, default=None),
             "forward_positive": sum(row[1] > 1 for row in rows), "forward_negative": sum(row[1] < -1 for row in rows),
             "right_positive": sum(row[2] > 1 for row in rows),
             "forward_and_right": sum(row[1] > 1 and row[2] > 1 for row in rows),
+            "jump_and_duck": sum(row[4] & 6 == 6 for row in rows),
             "yaw_delta_deg": angle_delta(views[-1][2], views[0][2]) if views else None,
             "origin_first": positions[0][1] if positions else None,
             "origin_last": positions[-1][1] if positions else None,
@@ -391,7 +485,11 @@ def summarize_movement(directory):
             "last_move": list(rows[-1][1:4]) if rows else None,
         }
     writer_stall = result["writer_stall"]
-    lease_start = result["before_writer_stall"]["last_local_publication_qpc"]
+    fault = phases["failed_stop_publish"][0][0].get("writer_fault")
+    if shared:
+        require(fault and fault["writer_exit_qpc"] > fault["writer_publication_qpc"]
+                and fault["writer_pid"] != pid, "writer crash not recorded")
+    lease_start = fault["writer_publication_qpc"] if fault else result["before_writer_stall"]["last_local_publication_qpc"]
     require(lease_start and not writer_stall["local_publications"], "writer stall not isolated")
     samples = [row for row in commands if lease_start <= row[0] < writer_stall["qpc"][1]]
     active = next((i for i, row in enumerate(samples) if abs(row[1]) > 1), None)
@@ -402,13 +500,16 @@ def summarize_movement(directory):
     before_f = phases["settle"][0][1]["candidates"][-1]
     after_f = phases["final_stop"][-1][1]["candidates"][-1]
     return {
+        **({"shared_input": shared["summary"]} if shared else {}),
         "pid": pid, "server_step_requests": len(steps), "game_period_ms": period,
         "observed_swap_fps": (after_f["swap"] - before_f["swap"]) * 1000 / ms(after_f["ready"] - before_f["ready"]),
         "foreground_usercmd": sum(row[3] for row in angles), "active_usercmd": len(angles),
         "clock_alignment_width_ms": epoch[1] - epoch[0],
         "stall_last_publish_to_movement_release_ms": ms(released - lease_start) if released else None,
         "stall_tail_yaw_delta_deg": angle_delta(stall_tail[-1][2], stall_tail[0][2]) if stall_tail else None,
-        "blocked_stop_publish_tested": "failed_stop_publish" in result,
+        "writer_fault": fault,
+        "stall_writer_exit_to_movement_release_ms": ms(released - fault["writer_exit_qpc"]) if fault and released else None,
+        "blocked_stop_publish_tested": not shared and "failed_stop_publish" in result,
         "phases": result,
     }
 
@@ -416,7 +517,10 @@ def summarize_movement(directory):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--mode", choices=("server", "client", "direct", "direct-movement"), required=True)
+    parser.add_argument("--mode", choices=("server", "client", "direct", "direct-movement", "shm", "shm-movement"), required=True)
     args = parser.parse_args()
-    output = summarize_movement(args.directory) if args.mode == "direct-movement" else summarize(args.directory, args.mode)
+    if args.mode.endswith("-movement"):
+        output = summarize_movement(args.directory, args.mode == "shm-movement")
+    else:
+        output = summarize(args.directory, args.mode)
     print(json.dumps(output, indent=2))

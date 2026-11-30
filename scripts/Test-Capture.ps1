@@ -4,8 +4,8 @@ param(
     [ValidateRange(1,100000)][int]$Frames=100,
     [switch]$VerifyPixels, [string]$OutputDirectory, [string]$ProfileDirectory,
     [switch]$VerifyTelemetryPixels, [switch]$TimingMatrix,
-    [ValidateSet('server','client','direct')][string]$ControlMatrix,
-    [switch]$DirectMovement,
+    [ValidateSet('server','client','direct','shm')][string]$ControlMatrix,
+    [switch]$DirectMovement, [switch]$InputEndurance,
     [ValidateRange(1,8)][int]$ControlRepeats = 6,
     [ValidateRange(1,360)][int]$DiagnosticYawRate,
     [ValidateRange(1,360)][int]$DiagnosticPitchRate,
@@ -38,6 +38,8 @@ $originalCreateMove = $env:CS16_CAPTURE_CLIENT_TIMING_CREATEMOVE
 $originalDirectBoot = $env:CS16_CAPTURE_DIRECT_BOOT
 $originalDirectInbox = $env:CS16_CAPTURE_DIRECT_INBOX
 $originalDirectMovement = $env:CS16_CAPTURE_DIRECT_MOVEMENT
+$originalShmSession = $env:CS16_CAPTURE_SHM_SESSION
+$originalEndurance = $env:CS16_CAPTURE_INPUT_ENDURANCE
 $directMailbox = $null
 try {
     $env:CS16_CAPTURE_PROFILE = $null
@@ -51,6 +53,8 @@ try {
     $env:CS16_CAPTURE_DIRECT_BOOT = $null
     $env:CS16_CAPTURE_DIRECT_INBOX = $null
     $env:CS16_CAPTURE_DIRECT_MOVEMENT = $null
+    $env:CS16_CAPTURE_SHM_SESSION = $null
+    $env:CS16_CAPTURE_INPUT_ENDURANCE = $null
     if ($ControlMatrix -and $TimingMatrix) { throw 'Select one diagnostic matrix.' }
     $usesTiming = $TimingMatrix -or [bool]$ControlMatrix
     if ($TimingMatrix -and (-not $ProfileDirectory -or $VerifyTelemetryPixels)) {
@@ -59,8 +63,14 @@ try {
     if ($ControlMatrix -and (-not $ProfileDirectory -or $VerifyTelemetryPixels)) {
         throw 'Control matrix requires -ProfileDirectory and collects its own telemetry pixels.'
     }
-    if ($DirectMovement -and $ControlMatrix -ne 'direct') {
-        throw '-DirectMovement requires -ControlMatrix direct.'
+    if ($DirectMovement -and $ControlMatrix -notin 'direct','shm') {
+        throw '-DirectMovement requires -ControlMatrix direct or shm.'
+    }
+    if ($InputEndurance) {
+        if (-not $DirectMovement -or $Frames -lt 8500) {
+            throw '-InputEndurance requires -DirectMovement and at least 8500 frames.'
+        }
+        $env:CS16_CAPTURE_INPUT_ENDURANCE = '1'
     }
     if ($PSBoundParameters.ContainsKey('TimingServerTickrate') -and -not $usesTiming) {
         throw '-TimingServerTickrate requires a diagnostic matrix.'
@@ -77,9 +87,11 @@ try {
     if ($PSBoundParameters.ContainsKey('DiagnosticFps')) { $env:CS16_CAPTURE_DIAGNOSTIC_FPS = "$DiagnosticFps" }
     if ($VerifyTelemetryPixels -and -not $ProfileDirectory) { throw 'Telemetry pixel checks require -ProfileDirectory.' }
     if ($ProfileDirectory) {
-        if ($VerifyPixels) { throw 'Run pixel readback separately from performance profiling.' }
+        if ($VerifyPixels -and ($ControlMatrix -ne 'shm' -or -not $DirectMovement -or $InputEndurance)) {
+            throw 'Run pixel readback separately from performance profiling, or in an isolated SHM movement probe.'
+        }
         $profile = (New-Item -ItemType Directory -Force -Path $ProfileDirectory).FullName
-        foreach ($name in 'receiver.jsonl','consumer.jsonl','telemetry-luma.bin','timing-client.bin','timing_server.csv','receiver-error.txt') {
+        foreach ($name in 'receiver.jsonl','consumer.jsonl','telemetry-luma.bin','timing-client.bin','timing_server.csv','receiver-error.txt','shm-input.json') {
             if (Test-Path -LiteralPath (Join-Path $profile $name)) { throw "Profile already exists in $profile." }
         }
         $env:CS16_CAPTURE_PROFILE = Join-Path $profile 'receiver.jsonl'
@@ -99,8 +111,11 @@ try {
         $directMailbox = New-DirectControlMailbox (Join-Path (Split-Path -Parent $game) 'cstrike') $profile
         $env:CS16_CAPTURE_DIRECT_BOOT = [IO.Path]::GetFileName($directMailbox.Boot)
         $env:CS16_CAPTURE_DIRECT_INBOX = $directMailbox.Inbox
-        if ($DirectMovement) { $env:CS16_CAPTURE_DIRECT_MOVEMENT = '1' }
     }
+    if ($ControlMatrix -eq 'shm') {
+        $env:CS16_CAPTURE_SHM_SESSION = [Guid]::NewGuid().ToString('N').Substring(0,16)
+    }
+    if ($DirectMovement) { $env:CS16_CAPTURE_DIRECT_MOVEMENT = '1' }
     if (-not $existingServer) {
         $serverOptions = @{ AimTraining = $true }
         if ($usesTiming) {
@@ -110,7 +125,7 @@ try {
             }
         }
         if ($ControlMatrix -eq 'client') { $serverOptions.DiagnosticClientControl = $true }
-        if ($ControlMatrix -eq 'direct') {
+        if ($ControlMatrix -in 'direct','shm') {
             if ($DirectMovement) { $serverOptions.DiagnosticDirectMovement = $true }
             else { $serverOptions.DiagnosticDirectControl = $true }
         }
@@ -157,6 +172,8 @@ try {
     $env:CS16_CAPTURE_DIRECT_BOOT = $originalDirectBoot
     $env:CS16_CAPTURE_DIRECT_INBOX = $originalDirectInbox
     $env:CS16_CAPTURE_DIRECT_MOVEMENT = $originalDirectMovement
+    $env:CS16_CAPTURE_SHM_SESSION = $originalShmSession
+    $env:CS16_CAPTURE_INPUT_ENDURANCE = $originalEndurance
     if ($server) {
         if (-not $server.HasExited) { Stop-Process -InputObject $server -Force }
         $server.WaitForExit()

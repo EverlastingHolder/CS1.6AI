@@ -32,7 +32,8 @@ $minHookSources = @('src/hook.c', 'src/buffer.c', 'src/trampoline.c', 'src/hde/h
     ForEach-Object { Join-Path $minHook $_ }
 $dllObjects = foreach ($source in @(
     (Join-Path $PSScriptRoot 'backbuffer32.c'),
-    (Join-Path $PSScriptRoot 'client_timing.c')
+    (Join-Path $PSScriptRoot 'client_timing.c'),
+    (Join-Path $PSScriptRoot 'shm_input_client.c')
 ) + $minHookSources) {
     $object = Join-Path $objects ([IO.Path]::GetFileNameWithoutExtension($source) + '.o')
     & $Compiler -std=c11 -O2 -c -I (Join-Path $minHook 'include') $source -o $object
@@ -43,9 +44,12 @@ $dllObjects = foreach ($source in @(
 if ($LASTEXITCODE -ne 0) { throw 'Could not build the OpenGL capture DLL.' }
 
 $benchObject = Join-Path $objects 'backbuffer_bench32.o'
-& $Compiler -std=c11 -O2 -Wall -Wextra -c (Join-Path $PSScriptRoot 'backbuffer_bench32.c') -o $benchObject
-if ($LASTEXITCODE -ne 0) { throw 'Could not compile the benchmark.' }
-& $Compiler -municode -static $benchObject -o $exe -ld3d11 -ldxgi -ldxguid -luser32 -lwinmm
+$bootstrapObject = Join-Path $objects 'shm_sdk_bootstrap.o'
+foreach ($unit in @(@('backbuffer_bench32.c', $benchObject), @('shm_sdk_bootstrap.c', $bootstrapObject))) {
+    & $Compiler -std=c11 -O2 -Wall -Wextra -c (Join-Path $PSScriptRoot $unit[0]) -o $unit[1]
+    if ($LASTEXITCODE -ne 0) { throw "Could not compile $($unit[0])." }
+}
+& $Compiler -municode -static $benchObject $bootstrapObject -o $exe -ld3d11 -ldxgi -ldxguid -luser32 -lwinmm -lpsapi
 if ($LASTEXITCODE -ne 0) { throw 'Could not build the benchmark.' }
 
 $package = @($dll, $exe, (Join-Path $PSScriptRoot 'Start-BackbufferBenchmark.cmd'),

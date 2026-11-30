@@ -4,6 +4,7 @@ mod direct_control;
 mod gpu_device;
 mod gpu_preprocess;
 mod profile;
+mod shm_control;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -15,6 +16,7 @@ use windows::Win32::System::Performance::QueryPerformanceCounter;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use backbuffer_source::{BackbufferFrame, BackbufferSource};
 use direct_control::DirectControl;
+use shm_control::ShmControl;
 use gpu_device::GraphicsDevice;
 use gpu_preprocess::GpuPreprocessor;
 use profile::stamp;
@@ -128,9 +130,96 @@ fn main() -> Result<()> {
     result
 }
 
+enum LocalInput {
+    Cfg(DirectControl),
+    Shared(ShmControl),
+}
+
+impl LocalInput {
+    fn open(pid: u32) -> Result<Option<Self>> {
+        let cfg = std::env::var_os("CS16_CAPTURE_DIRECT_INBOX");
+        let session = std::env::var_os("CS16_CAPTURE_SHM_SESSION");
+        match (cfg, session) {
+            (Some(path), None) => Ok(Some(Self::Cfg(DirectControl::open(std::path::Path::new(&path))?))),
+            (None, Some(session)) => {
+                let session = session.to_str().context("invalid shared input session encoding")?;
+                Ok(Some(Self::Shared(ShmControl::open(session, pid)?)))
+            }
+            (None, None) => Ok(None),
+            _ => bail!("select exactly one diagnostic local input transport"),
+        }
+    }
+
+    fn publish(&mut self, mask: u16) -> Result<bool> {
+        match self {
+            Self::Cfg(input) => input.publish(mask),
+            Self::Shared(input) => input.publish(mask),
+        }
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        match self {
+            Self::Cfg(input) => input.stop().map(|_| ()),
+            Self::Shared(input) => input.stop().map(|_| ()),
+        }
+    }
+}
+
+fn crash_shared_writer(input: &mut ShmControl, pid: u32) -> Result<serde_json::Value> {
+    use std::process::{Command, Stdio};
+
+    let session = std::env::var("CS16_CAPTURE_SHM_SESSION")?;
+    let mut child = Command::new(std::env::current_exe()?)
+        .arg("--shm-writer-probe")
+        .arg(session)
+        .arg(pid.to_string())
+        .env_remove("CS16_CAPTURE_PROFILE")
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let child_pid = child.id();
+    let mut line = String::new();
+    let read_result = child.stdout.take().context("missing writer probe stdout").and_then(|stdout| {
+        let (sender, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let result = BufReader::new(stdout).read_line(&mut line).map(|_| line);
+            let _ = sender.send(result);
+        });
+        line = received.recv_timeout(Duration::from_secs(3))??;
+        Ok(())
+    });
+    let kill = child.kill();
+    let outcome = child.wait()?;
+    let killed_qpc = qpc_now()?;
+    read_result?;
+    kill.context("terminating the probe writer")?;
+    ensure!(!outcome.success(), "writer probe exited successfully before termination");
+    let publication: serde_json::Value = serde_json::from_str(&line).context("missing writer probe publication")?;
+    let generation = publication["generation"].as_u64().context("missing writer generation")?;
+    let seq = publication["seq"].as_u64().context("missing writer sequence")?;
+    let publish_qpc = publication["publish_qpc"].as_i64().context("missing writer publication QPC")?;
+    input.adopt_for_probe(generation, seq, 17, publish_qpc)?;
+    Ok(json!({"ok":true,"error":"writer_process_terminated","writer_pid":child_pid,
+        "writer_publication_qpc":publish_qpc,"writer_exit_qpc":killed_qpc,"writer_seq":seq}))
+}
+
 fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let pid: u32 = args.next().context("missing game PID")?.parse()?;
+    let first = args.next().context("missing game PID")?;
+    if first == "--shm-writer-probe" {
+        let session = args.next().context("missing shared input session")?;
+        let pid = args.next().context("missing game PID")?.parse()?;
+        ensure!(args.next().is_none(), "unexpected shared input probe arguments");
+        let mut writer = ShmControl::attach_for_probe(&session, pid)?;
+        let (generation, seq, publish_qpc) = writer.publish_now(17)?;
+        writer.wait_applied_ack(generation, seq, Duration::from_secs(1))?;
+        println!("{}", json!({"generation": generation, "seq": seq, "publish_qpc": publish_qpc}));
+        std::io::stdout().flush()?;
+        loop {
+            std::thread::park();
+        }
+    }
+    let pid: u32 = first.parse()?;
     let port: u16 = args.next().context("missing consumer port")?.parse()?;
     ensure!(args.next().is_none() && port != 0, "usage: capture-receiver GAME_PID PORT");
     let listener = TcpListener::bind(BRIDGE_ADDRESS)?;
@@ -141,8 +230,7 @@ fn run() -> Result<()> {
     let mut reader = BufReader::new(consumer.try_clone()?);
     let profile_path = std::env::var_os("CS16_CAPTURE_PROFILE").map(std::path::PathBuf::from);
     let profiling = profile_path.is_some();
-    let mut direct = std::env::var_os("CS16_CAPTURE_DIRECT_INBOX")
-        .map(|path| DirectControl::open(std::path::Path::new(&path))).transpose()?;
+    let mut direct = LocalInput::open(pid)?;
     let movement_probe = std::env::var_os("CS16_CAPTURE_DIRECT_MOVEMENT").is_some();
     ensure!(direct.is_none() || profiling, "direct control requires a diagnostic trace");
     let mut rows = Vec::new();
@@ -158,6 +246,9 @@ fn run() -> Result<()> {
     let mut previous_sequence = next_frame(&mut source)?.sequence;
     let mut bridge = AimBridge::accept(&listener)?;
     bridge.wait_for_player()?;
+    if let Some(LocalInput::Shared(input)) = &direct {
+        input.wait_ready(Duration::from_secs(5))?;
+    }
     let (handle, allocation_bytes, frame_bytes) = preprocess.hip_shared_buffer_info()?;
     write_json_line(&mut consumer, &json!({
         "ready": true, "hip_handle": handle, "hip_pid": unsafe { GetCurrentProcessId() },
@@ -174,21 +265,59 @@ fn run() -> Result<()> {
         };
         let command = line.trim();
         if command == "QUIT" {
-            if let Some(mailbox) = &mut direct { mailbox.stop()?; }
+            match &mut direct {
+                Some(LocalInput::Cfg(input)) => { input.stop()?; }
+                Some(LocalInput::Shared(input)) => {
+                    let (generation, seq, _) = input.publish_now(0)?;
+                    let applied = input.wait_applied_ack(generation, seq, Duration::from_secs(1));
+                    if let Some(path) = &profile_path {
+                        input.save(&path.with_file_name("shm-input.json"))?;
+                    }
+                    applied?;
+                }
+                None => {}
+            }
             bridge.stop();
             reply(&mut consumer, json!({"ok":true}), trace, &mut rows, command)?;
             break;
         }
         if command == "INPUT_FAULT" {
             ensure!(movement_probe, "fault injection requires the movement probe");
-            direct.as_mut().context("fault injection requires direct control")?.probe_blocked_stop()?;
-            reply(&mut consumer, json!({"ok":true,"error":"mailbox_temp_exists"}), trace, &mut rows, command)?;
+            let response = match direct.as_mut().context("fault injection requires local input")? {
+                LocalInput::Cfg(input) => {
+                    input.probe_blocked_stop()?;
+                    json!({"ok":true,"error":"mailbox_temp_exists"})
+                }
+                LocalInput::Shared(input) => crash_shared_writer(input, pid)?,
+            };
+            reply(&mut consumer, response, trace, &mut rows, command)?;
+            continue;
+        }
+        if command == "INPUT_RECONNECT" || command == "INPUT_BURST" {
+            ensure!(movement_probe, "shared input fault probe requires the movement probe");
+            let Some(LocalInput::Shared(input)) = &mut direct else {
+                bail!("probe requires shared input");
+            };
+            if command == "INPUT_RECONNECT" {
+                let (generation, seq, _) = input.reconnect()?;
+                input.wait_applied_ack(generation, seq, Duration::from_secs(1))?;
+            } else {
+                input.burst_for_probe([16, 32, 0])?;
+            }
+            reply(&mut consumer, json!({"ok":true}), trace, &mut rows, command)?;
             continue;
         }
         if let Some(server_command) = command.strip_prefix("STATE ") {
             let reset = server_command.starts_with("HEADRESET ") || server_command.starts_with("HEADRESETX ");
             if reset {
-                if let Some(mailbox) = &mut direct { mailbox.stop()?; }
+                match &mut direct {
+                    Some(LocalInput::Cfg(input)) => { input.stop()?; }
+                    Some(LocalInput::Shared(input)) => {
+                        let (generation, seq, _) = input.publish_now(0)?;
+                        input.wait_applied_ack(generation, seq, Duration::from_secs(1))?;
+                    }
+                    None => {}
+                }
             }
             trace.action[0] = stamp(profiling);
             let state = bridge.state(server_command)?;
@@ -261,6 +390,7 @@ fn run() -> Result<()> {
         response["hip_sequence"] = json!(frame.sequence);
         response["ready_qpc"] = json!(frame.ready_qpc);
         reply(&mut consumer, response, trace, &mut rows, command)?;
+        if let Some(LocalInput::Shared(input)) = &mut direct { input.collect()?; }
     }
     if let Some(path) = profile_path { profile::save(&path, &rows)?; }
     Ok(())

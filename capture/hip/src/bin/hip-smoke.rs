@@ -232,7 +232,11 @@ fn main() -> Result<()> {
         Err(error) => return Err(error.into()),
     };
     ensure!(!telemetry_pixels || profile_path.is_some(), "telemetry pixels require profiling");
-    ensure!(control_repeats.is_none() || (profile_path.is_some() && !timing_matrix && !telemetry_pixels && !verify),
+    let shared_input_pixel_test = std::env::var_os("CS16_CAPTURE_SHM_SESSION").is_some()
+        && std::env::var_os("CS16_CAPTURE_DIRECT_MOVEMENT").is_some()
+        && std::env::var_os("CS16_CAPTURE_INPUT_ENDURANCE").is_none();
+    ensure!(control_repeats.is_none() || (profile_path.is_some() && !timing_matrix
+        && !telemetry_pixels && (!verify || shared_input_pixel_test)),
         "control matrix requires profiling and its own pixel checks");
     ensure!(!timing_matrix || (profile_path.is_some() && !telemetry_pixels && !verify),
         "timing matrix requires profiling and its own pixel checks");
@@ -250,9 +254,17 @@ fn main() -> Result<()> {
     let mut last_sequence=0;
     let mut host_pixel_bytes: u64=0;
     let mut reference_bgra_hash=None;
+    let endurance = std::env::var_os("CS16_CAPTURE_INPUT_ENDURANCE").is_some();
     let started=Instant::now();
     for index in 0..count {
-        let mut reply=trace.request(&mut reader,if index==0 {"FRAME"}else{"STEP 0"})?;
+        // Periodic neutral updates keep the input path active. Sparse SAMPLE
+        // requests keep the fixed-capacity server timing log within its budget.
+        let baseline_command = if index == 0 || (endurance && index % 8 != 0) {
+            "FRAME"
+        } else {
+            "STEP 0"
+        };
+        let mut reply=trace.request(&mut reader,baseline_command)?;
         if reply.get("hip_sequence").is_none() {
             ensure!(reply["state"]["ms"].as_i64().is_some_and(|v|v>=3200),"missing frame before terminal");
             let reset=trace.request(&mut reader,"STATE HEADRESET 1")?;

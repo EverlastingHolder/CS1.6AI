@@ -5,6 +5,7 @@
 #include <string.h>
 #include "MinHook.h"
 #include "client_timing.h"
+#include "shm_input_client.h"
 
 #define CLIENT_TIMING_CAPACITY 1000000u
 #define CLIENT_TIMING_VERSION 1u
@@ -113,6 +114,7 @@ typedef struct ClientTimingState {
     BOOL post_run_cmd_enabled;
     BOOL create_move_enabled;
     BOOL direct_movement_enabled;
+    BOOL shm_requested;
     CalcRefdefFn original_refdef;
     ProcessPlayerStateFn original_process_state;
     TransferLocalOverridesFn original_transfer;
@@ -269,6 +271,7 @@ static void __cdecl hooked_create_move(float frametime, UserCmdPrefix *command, 
     if (g_client_timing.original_create_move != NULL)
         g_client_timing.original_create_move(frametime, command, active);
     ended = qpc_now();
+    if (g_client_timing.shm_requested) ShmInputPoll();
 
     if (active) flags |= CLIENT_RECORD_CREATE_MOVE_ACTIVE;
     if (command != NULL) {
@@ -337,6 +340,8 @@ void ClientTimingInitialize(void)
     WCHAR direct_movement[8];
 
     if (InterlockedCompareExchange(&g_client_timing.initialized, 1, 0) != 0) return;
+    g_client_timing.shm_requested =
+        GetEnvironmentVariableW(L"CS16_CAPTURE_SHM_SESSION", NULL, 0) == 17;
     path_length = GetEnvironmentVariableW(L"CS16_CAPTURE_CLIENT_TIMING", path, ARRAYSIZE(path));
     if (path_length == 0 || path_length >= ARRAYSIZE(path)) {
         InterlockedExchange(&g_client_timing.initialized, 2);
@@ -419,6 +424,7 @@ void ClientTimingTryInstall(void)
     HMODULE client;
     ClientTimingHeader *header = g_client_timing.header;
     if (header == NULL) return;
+    if (g_client_timing.shm_requested && !ShmInputEnabled()) ShmInputInitialize();
     client = GetModuleHandleW(L"client.dll");
     if (client == NULL) {
         InterlockedOr(&header->setup_error, 0x40000000L);
@@ -443,7 +449,8 @@ void ClientTimingTryInstall(void)
                          (LPVOID *)&g_client_timing.original_post_run_cmd,
                          CLIENT_TIMING_POST_RUN_CMD);
     }
-    if (g_client_timing.create_move_enabled || g_client_timing.direct_movement_enabled) {
+    if (g_client_timing.create_move_enabled || g_client_timing.direct_movement_enabled ||
+        g_client_timing.shm_requested) {
         install_callback(client, "CL_CreateMove", (LPVOID)hooked_create_move,
                          &g_client_timing.create_move_state,
                          (LPVOID *)&g_client_timing.original_create_move,
