@@ -87,9 +87,18 @@ new g_timingClockRaw[TIMING_CAPACITY];
 new Float:g_timingGameTime[TIMING_CAPACITY];
 new Float:g_timingYaw[TIMING_CAPACITY];
 new Float:g_timingPitch[TIMING_CAPACITY];
+new Float:g_timingOriginX[TIMING_CAPACITY];
+new Float:g_timingOriginY[TIMING_CAPACITY];
+new Float:g_timingOriginZ[TIMING_CAPACITY];
+new Float:g_timingVelocityX[TIMING_CAPACITY];
+new Float:g_timingVelocityY[TIMING_CAPACITY];
+new Float:g_timingVelocityZ[TIMING_CAPACITY];
 new g_outputTimingRequest;
 new bool:g_timingCmdStartMarked;
 new bool:g_diagnosticClientControl;
+new bool:g_diagnosticDirectControl;
+new bool:g_diagnosticDirectMovement;
+new bool:g_directMovementActive;
 new g_diagnosticAction;
 new Float:g_diagnosticYawRate = TURN_RATE;
 new Float:g_diagnosticPitchRate = 16.0;
@@ -119,9 +128,16 @@ public plugin_init()
 	g_timingEnabled = timingProbe[0] != 0;
 	if (g_timingEnabled)
 	{
-		new diagnosticControl[8], rateText[16];
+		new diagnosticControl[8], directControl[8], directMovement[8], rateText[16];
 		get_localinfo("aim_hall_diag_client_control", diagnosticControl, charsmax(diagnosticControl));
 		g_diagnosticClientControl = equal(diagnosticControl, "1") != 0;
+		get_localinfo("aim_hall_diag_direct_control", directControl, charsmax(directControl));
+		g_diagnosticDirectControl = equal(directControl, "1") != 0;
+		get_localinfo("aim_hall_diag_direct_movement", directMovement, charsmax(directMovement));
+		g_diagnosticDirectMovement = equal(directMovement, "1") != 0;
+		if ((g_diagnosticDirectControl && g_diagnosticDirectMovement)
+			|| ((g_diagnosticDirectControl || g_diagnosticDirectMovement) && g_diagnosticClientControl))
+			set_fail_state("Select exactly one diagnostic control mode.");
 		get_localinfo("aim_hall_diag_yawrate", rateText, charsmax(rateText));
 		if (rateText[0])
 		{
@@ -142,6 +158,8 @@ public plugin_init()
 	}
 	if (g_diagnosticClientControl)
 		server_print("[aim_hall] Diagnostic client control enabled; server rates %.0f/%.0f deg/s.", g_diagnosticYawRate, g_diagnosticPitchRate);
+	if (g_diagnosticDirectControl || g_diagnosticDirectMovement)
+		server_print("[aim_hall] Direct usercmd diagnostic enabled (movement=%d).", _:g_diagnosticDirectMovement);
 	register_forward(FM_StartFrame, "on_frame");
 	register_forward(FM_CmdStart, "on_command");
 	RegisterHamPlayer(Ham_Player_PostThink, "on_player_postthink", 1);
@@ -164,7 +182,8 @@ public client_putinserver(id)
 	{
 		new ip[48];
 		get_user_ip(id, ip, charsmax(ip), 1);
-		if (!g_diagnosticClientControl || equal(ip, "127.0.0.1"))
+		if ((!g_diagnosticClientControl && !g_diagnosticDirectControl && !g_diagnosticDirectMovement)
+			|| equal(ip, "127.0.0.1"))
 		{
 			g_client = id;
 			if (g_diagnosticClientControl)
@@ -190,6 +209,7 @@ public client_disconnected(id)
 	if (id == g_client)
 	{
 		release_diagnostic_buttons();
+		g_directMovementActive = false;
 		g_client = 0;
 		g_action = 0;
 		g_request = RequestNone;
@@ -247,11 +267,19 @@ public on_command(id, command, seed)
 {
 	if (id == g_client)
 	{
-		set_uc(command, UC_Buttons, 0);
-		set_uc(command, UC_ForwardMove, 0.0);
-		set_uc(command, UC_SideMove, 0.0);
-		set_uc(command, UC_UpMove, 0.0);
-		if (!g_diagnosticClientControl)
+		if (g_diagnosticDirectMovement && g_directMovementActive)
+		{
+			new buttons = get_uc(command, UC_Buttons);
+			set_uc(command, UC_Buttons, buttons & (IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT | IN_JUMP | IN_DUCK));
+		}
+		else
+		{
+			set_uc(command, UC_Buttons, 0);
+			set_uc(command, UC_ForwardMove, 0.0);
+			set_uc(command, UC_SideMove, 0.0);
+			set_uc(command, UC_UpMove, 0.0);
+		}
+		if (!g_diagnosticClientControl && !g_diagnosticDirectControl && !g_diagnosticDirectMovement)
 			set_uc(command, UC_ViewAngles, g_view);
 		if (g_request == RequestStep || g_request == RequestReset || g_request == RequestAim)
 		{
@@ -284,7 +312,7 @@ public on_player_postthink(id)
 	}
 	if (id != g_client || !is_user_alive(id))
 		return HAM_IGNORED;
-	if (g_diagnosticClientControl)
+	if (g_diagnosticClientControl || g_diagnosticDirectControl || g_diagnosticDirectMovement)
 	{
 		// Ham post-hook: read the server-applied view angle after GoldSrc consumes the client usercmd.
 		pev(id, pev_v_angle, g_view);
@@ -297,8 +325,11 @@ public on_player_postthink(id)
 	}
 	if (g_timingEnabled)
 		timing_mark(TimingPostThinkApplied);
-	set_pev(id, pev_velocity, Float:{0.0, 0.0, 0.0});
-	set_pev(id, pev_basevelocity, Float:{0.0, 0.0, 0.0});
+	if (!g_diagnosticDirectMovement || !g_directMovementActive)
+	{
+		set_pev(id, pev_velocity, Float:{0.0, 0.0, 0.0});
+		set_pev(id, pev_basevelocity, Float:{0.0, 0.0, 0.0});
+	}
 	new Float:now = get_gametime();
 	if (g_timingEnabled && g_timingActiveKind != TimingNone
 		&& g_commandSeen && g_commandSerial > g_pendingCommandSerial)
@@ -380,7 +411,7 @@ public on_frame()
 	if (g_lastFrameTime > 0.0)
 	{
 		new Float:dt = now - g_lastFrameTime;
-		if (!g_diagnosticClientControl && dt > 0.0 && dt < 0.1 && g_action)
+		if (!g_diagnosticClientControl && !g_diagnosticDirectControl && !g_diagnosticDirectMovement && dt > 0.0 && dt < 0.1 && g_action)
 		{
 			new Float:scale = (g_action >= 5) ? 0.70710678 : 1.0;
 			new Float:yawRate = g_reportMiss ? g_diagnosticPitchRate : g_diagnosticYawRate;
@@ -420,6 +451,7 @@ public on_frame()
 		if (socket_is_writable(g_socket, 0))
 		{
 			g_connecting = false;
+			g_directMovementActive = g_diagnosticDirectMovement;
 			queue_text("READY^n");
 		}
 		else if (now >= g_retryAt)
@@ -447,6 +479,7 @@ open_bridge(Float:now)
 close_bridge()
 {
 	release_diagnostic_buttons();
+	g_directMovementActive = false;
 	if (g_socket != -1)
 		socket_close(g_socket);
 	g_socket = -1;
@@ -573,13 +606,15 @@ bool:handle_input()
 	if (equal(command, "STEP") && fields == 2)
 	{
 		new action = str_to_num(first);
-		if (action < 0 || action > (g_diagnosticClientControl ? 4 : 8) || !g_client || !is_user_alive(g_client) || !g_target || !is_user_alive(g_target))
+		if (action < 0 || action > ((g_diagnosticClientControl || g_diagnosticDirectControl || g_diagnosticDirectMovement) ? 4 : 8) || !g_client || !is_user_alive(g_client) || !g_target || !is_user_alive(g_target))
+			return false;
+		if ((g_diagnosticDirectControl || g_diagnosticDirectMovement) && action != 0)
 			return false;
 		g_action = action;
 		if (g_timingEnabled)
 		{
 			timing_mark(TimingStepAccepted);
-			g_timingFirstIntegratePending = !g_diagnosticClientControl && action != 0;
+			g_timingFirstIntegratePending = !g_diagnosticClientControl && !g_diagnosticDirectControl && !g_diagnosticDirectMovement && action != 0;
 		}
 		if (g_diagnosticClientControl)
 			set_diagnostic_action(action);
@@ -855,6 +890,24 @@ timing_mark_at(TimingEvent:event, Float:gameTime)
 	g_timingGameTime[index] = gameTime;
 	g_timingYaw[index] = g_view[1];
 	g_timingPitch[index] = g_view[0];
+	g_timingOriginX[index] = 0.0;
+	g_timingOriginY[index] = 0.0;
+	g_timingOriginZ[index] = 0.0;
+	g_timingVelocityX[index] = 0.0;
+	g_timingVelocityY[index] = 0.0;
+	g_timingVelocityZ[index] = 0.0;
+	if (event == TimingPostThinkApplied && g_client && is_user_alive(g_client))
+	{
+		new Float:origin[3], Float:velocity[3];
+		pev(g_client, pev_origin, origin);
+		pev(g_client, pev_velocity, velocity);
+		g_timingOriginX[index] = origin[0];
+		g_timingOriginY[index] = origin[1];
+		g_timingOriginZ[index] = origin[2];
+		g_timingVelocityX[index] = velocity[0];
+		g_timingVelocityY[index] = velocity[1];
+		g_timingVelocityZ[index] = velocity[2];
+	}
 }
 
 timing_mark_for(request, TimingEvent:event)
@@ -916,17 +969,19 @@ timing_dump()
 		return;
 	}
 	if (g_timingWritten == 0)
-		fprintf(file, "request_id,request_kind,event,server_frame,action,yaw,pitch,get_gametime_seconds,tickcount_raw^n");
+		fprintf(file, "request_id,request_kind,event,server_frame,action,yaw,pitch,get_gametime_seconds,tickcount_raw,origin_x,origin_y,origin_z,velocity_x,velocity_y,velocity_z^n");
 	new requestName[16], eventName[24];
 	for (new i = g_timingWritten; i < g_timingCount; ++i)
 	{
 		new meta = g_timingMeta[i];
 		timing_request_name(TimingRequestKind:((meta >> 8) & 0xf), requestName, charsmax(requestName));
 		timing_event_name(TimingEvent:(meta & 0xff), eventName, charsmax(eventName));
-		fprintf(file, "%d,%s,%s,%d,%d,%.3f,%.3f,%.6f,%d^n",
+		fprintf(file, "%d,%s,%s,%d,%d,%.3f,%.3f,%.6f,%d,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f^n",
 			g_timingRequest[i], requestName, eventName,
 			g_timingFrame[i], (meta >> 12) & 0xf, g_timingYaw[i], g_timingPitch[i],
-			g_timingGameTime[i], g_timingClockRaw[i]);
+			g_timingGameTime[i], g_timingClockRaw[i],
+			g_timingOriginX[i], g_timingOriginY[i], g_timingOriginZ[i],
+			g_timingVelocityX[i], g_timingVelocityY[i], g_timingVelocityZ[i]);
 	}
 	fclose(file);
 	g_timingWritten = g_timingCount;

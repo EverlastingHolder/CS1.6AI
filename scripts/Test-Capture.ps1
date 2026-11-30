@@ -4,7 +4,8 @@ param(
     [ValidateRange(1,100000)][int]$Frames=100,
     [switch]$VerifyPixels, [string]$OutputDirectory, [string]$ProfileDirectory,
     [switch]$VerifyTelemetryPixels, [switch]$TimingMatrix,
-    [ValidateSet('server','client')][string]$ControlMatrix,
+    [ValidateSet('server','client','direct')][string]$ControlMatrix,
+    [switch]$DirectMovement,
     [ValidateRange(1,8)][int]$ControlRepeats = 6,
     [ValidateRange(1,360)][int]$DiagnosticYawRate,
     [ValidateRange(1,360)][int]$DiagnosticPitchRate,
@@ -34,6 +35,10 @@ $originalClientTiming = $env:CS16_CAPTURE_CLIENT_TIMING
 $originalServerTiming = $env:CS16_CAPTURE_SERVER_TIMING
 $originalControl = $env:CS16_CAPTURE_CONTROL_MATRIX
 $originalCreateMove = $env:CS16_CAPTURE_CLIENT_TIMING_CREATEMOVE
+$originalDirectBoot = $env:CS16_CAPTURE_DIRECT_BOOT
+$originalDirectInbox = $env:CS16_CAPTURE_DIRECT_INBOX
+$originalDirectMovement = $env:CS16_CAPTURE_DIRECT_MOVEMENT
+$directMailbox = $null
 try {
     $env:CS16_CAPTURE_PROFILE = $null
     $env:CS16_CAPTURE_TELEMETRY_PIXELS = $null
@@ -43,6 +48,9 @@ try {
     $env:CS16_CAPTURE_SERVER_TIMING = $null
     $env:CS16_CAPTURE_CONTROL_MATRIX = $null
     $env:CS16_CAPTURE_CLIENT_TIMING_CREATEMOVE = $null
+    $env:CS16_CAPTURE_DIRECT_BOOT = $null
+    $env:CS16_CAPTURE_DIRECT_INBOX = $null
+    $env:CS16_CAPTURE_DIRECT_MOVEMENT = $null
     if ($ControlMatrix -and $TimingMatrix) { throw 'Select one diagnostic matrix.' }
     $usesTiming = $TimingMatrix -or [bool]$ControlMatrix
     if ($TimingMatrix -and (-not $ProfileDirectory -or $VerifyTelemetryPixels)) {
@@ -50,6 +58,9 @@ try {
     }
     if ($ControlMatrix -and (-not $ProfileDirectory -or $VerifyTelemetryPixels)) {
         throw 'Control matrix requires -ProfileDirectory and collects its own telemetry pixels.'
+    }
+    if ($DirectMovement -and $ControlMatrix -ne 'direct') {
+        throw '-DirectMovement requires -ControlMatrix direct.'
     }
     if ($PSBoundParameters.ContainsKey('TimingServerTickrate') -and -not $usesTiming) {
         throw '-TimingServerTickrate requires a diagnostic matrix.'
@@ -68,7 +79,7 @@ try {
     if ($ProfileDirectory) {
         if ($VerifyPixels) { throw 'Run pixel readback separately from performance profiling.' }
         $profile = (New-Item -ItemType Directory -Force -Path $ProfileDirectory).FullName
-        foreach ($name in 'receiver.jsonl','consumer.jsonl','telemetry-luma.bin','timing-client.bin','timing_server.csv') {
+        foreach ($name in 'receiver.jsonl','consumer.jsonl','telemetry-luma.bin','timing-client.bin','timing_server.csv','receiver-error.txt') {
             if (Test-Path -LiteralPath (Join-Path $profile $name)) { throw "Profile already exists in $profile." }
         }
         $env:CS16_CAPTURE_PROFILE = Join-Path $profile 'receiver.jsonl'
@@ -83,6 +94,13 @@ try {
     $env:TMP = $env:TEMP
     $existingServer = Get-NetUDPEndpoint -LocalPort 27033 -ErrorAction SilentlyContinue
     if ($usesTiming -and $existingServer) { throw 'The diagnostic matrix requires its own local server on UDP 27033.' }
+    if ($ControlMatrix -eq 'direct') {
+        . (Join-Path $PSScriptRoot 'New-DirectControlMailbox.ps1')
+        $directMailbox = New-DirectControlMailbox (Join-Path (Split-Path -Parent $game) 'cstrike') $profile
+        $env:CS16_CAPTURE_DIRECT_BOOT = [IO.Path]::GetFileName($directMailbox.Boot)
+        $env:CS16_CAPTURE_DIRECT_INBOX = $directMailbox.Inbox
+        if ($DirectMovement) { $env:CS16_CAPTURE_DIRECT_MOVEMENT = '1' }
+    }
     if (-not $existingServer) {
         $serverOptions = @{ AimTraining = $true }
         if ($usesTiming) {
@@ -92,6 +110,10 @@ try {
             }
         }
         if ($ControlMatrix -eq 'client') { $serverOptions.DiagnosticClientControl = $true }
+        if ($ControlMatrix -eq 'direct') {
+            if ($DirectMovement) { $serverOptions.DiagnosticDirectMovement = $true }
+            else { $serverOptions.DiagnosticDirectControl = $true }
+        }
         if ($PSBoundParameters.ContainsKey('DiagnosticYawRate')) { $serverOptions.DiagnosticYawRate = $DiagnosticYawRate }
         if ($PSBoundParameters.ContainsKey('DiagnosticPitchRate')) { $serverOptions.DiagnosticPitchRate = $DiagnosticPitchRate }
         $server = & (Join-Path $root 'environment/server/Start-Counterstrafe.ps1') @serverOptions
@@ -106,7 +128,12 @@ try {
     $arguments = @((Join-Path $output 'backbuffer-bench32.exe'), $game, "$Frames")
     if ($VerifyPixels) { $arguments += '--verify-pixels' }
     & (Join-Path $output 'hip-smoke.exe') @arguments
-    if ($LASTEXITCODE -ne 0) { throw 'Capture smoke failed.' }
+    if ($LASTEXITCODE -ne 0) {
+        if ($ProfileDirectory -and (Test-Path -LiteralPath (Join-Path $profile 'receiver-error.txt'))) {
+            Get-Content -LiteralPath (Join-Path $profile 'receiver-error.txt') | Out-Host
+        }
+        throw 'Capture smoke failed.'
+    }
     if ($usesTiming) {
         Copy-Item -LiteralPath $server.TimingProbeOutputPath -Destination (Join-Path $profile 'timing_server.csv')
         if (-not (Test-Path -LiteralPath $env:CS16_CAPTURE_CLIENT_TIMING -PathType Leaf)) {
@@ -127,9 +154,16 @@ try {
     $env:CS16_CAPTURE_SERVER_TIMING = $originalServerTiming
     $env:CS16_CAPTURE_CONTROL_MATRIX = $originalControl
     $env:CS16_CAPTURE_CLIENT_TIMING_CREATEMOVE = $originalCreateMove
+    $env:CS16_CAPTURE_DIRECT_BOOT = $originalDirectBoot
+    $env:CS16_CAPTURE_DIRECT_INBOX = $originalDirectInbox
+    $env:CS16_CAPTURE_DIRECT_MOVEMENT = $originalDirectMovement
     if ($server) {
         if (-not $server.HasExited) { Stop-Process -InputObject $server -Force }
         $server.WaitForExit()
         $server.Dispose()
+    }
+    if ($directMailbox) {
+        foreach ($file in $directMailbox.Owned) { Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue }
+        Remove-Item -LiteralPath $directMailbox.Link -ErrorAction SilentlyContinue
     }
 }

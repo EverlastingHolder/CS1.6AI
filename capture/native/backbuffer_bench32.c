@@ -384,6 +384,17 @@ int wmain(int argc, wchar_t **argv) {
                    hl_path, hip_mode ? 2560 : 1280, hip_mode ? 1440 : 720) < 0) {
         fwprintf(stderr, L"Could not build hl.exe command line.\n"); return 1;
     }
+    wchar_t direct_boot[32];
+    DWORD direct_length = hip_mode ? GetEnvironmentVariableW(
+        L"CS16_CAPTURE_DIRECT_BOOT", direct_boot, ARRAYSIZE(direct_boot)) : 0;
+    if (direct_length) {
+        if (direct_length != 17 || wcscmp(direct_boot + 8, L"_boot.cfg") != 0
+            || wcsspn(direct_boot, L"0123456789abcdefghijklmnopqrstuvwxyz") != 8
+            || wcscat_s(command_line, ARRAYSIZE(command_line), L" +exec ") != 0
+            || wcscat_s(command_line, ARRAYSIZE(command_line), direct_boot) != 0) {
+            fwprintf(stderr, L"Invalid diagnostic control bootstrap filename.\n"); return 2;
+        }
+    }
     ZeroMemory(&si, sizeof(si));
     si.cb = sizeof(si);
     if (background_mode) {

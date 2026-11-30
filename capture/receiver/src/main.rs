@@ -1,5 +1,6 @@
 //! Локальный приёмник кадров. Экспорт D3D12 BGRA8 в HIP, без ML runtime.
 mod backbuffer_source;
+mod direct_control;
 mod gpu_device;
 mod gpu_preprocess;
 mod profile;
@@ -13,6 +14,7 @@ use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Performance::QueryPerformanceCounter;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use backbuffer_source::{BackbufferFrame, BackbufferSource};
+use direct_control::DirectControl;
 use gpu_device::GraphicsDevice;
 use gpu_preprocess::GpuPreprocessor;
 use profile::stamp;
@@ -87,6 +89,7 @@ fn write_json_line(stream: &mut TcpStream, value: &serde_json::Value) -> Result<
 struct CommandTrace {
     rx: i64,
     action: [i64; 2],
+    local_input: [i64; 2],
     minimum: i64,
     selected: i64,
     sample: [i64; 2],
@@ -105,6 +108,7 @@ fn reply(
         let sent = stamp(true);
         rows.push(json!({
             "command": command, "rx": trace.rx, "action": trace.action,
+            "local_input": trace.local_input,
             "minimum": trace.minimum, "selected": trace.selected, "sample": trace.sample,
             "preprocess": trace.preprocess, "candidates": trace.candidates,
             "d3d12_gpu_ms": trace.gpu_ms, "tx": tx, "sent": sent, "sequence": value["hip_sequence"],
@@ -114,6 +118,17 @@ fn reply(
 }
 
 fn main() -> Result<()> {
+    let result = run();
+    if let Err(error) = &result {
+        if let Some(path) = std::env::var_os("CS16_CAPTURE_PROFILE") {
+            let path = std::path::PathBuf::from(path).with_file_name("receiver-error.txt");
+            let _ = std::fs::write(path, format!("{error:#}\n"));
+        }
+    }
+    result
+}
+
+fn run() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let pid: u32 = args.next().context("missing game PID")?.parse()?;
     let port: u16 = args.next().context("missing consumer port")?.parse()?;
@@ -126,6 +141,10 @@ fn main() -> Result<()> {
     let mut reader = BufReader::new(consumer.try_clone()?);
     let profile_path = std::env::var_os("CS16_CAPTURE_PROFILE").map(std::path::PathBuf::from);
     let profiling = profile_path.is_some();
+    let mut direct = std::env::var_os("CS16_CAPTURE_DIRECT_INBOX")
+        .map(|path| DirectControl::open(std::path::Path::new(&path))).transpose()?;
+    let movement_probe = std::env::var_os("CS16_CAPTURE_DIRECT_MOVEMENT").is_some();
+    ensure!(direct.is_none() || profiling, "direct control requires a diagnostic trace");
     let mut rows = Vec::new();
     let graphics = GraphicsDevice::open(0)?;
     let mut verify_pixels = std::env::var_os("CS16_CAPTURE_VERIFY_PIXELS").is_some();
@@ -150,35 +169,57 @@ fn main() -> Result<()> {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 { break; }
         let mut trace = CommandTrace {
-            rx: stamp(profiling), action: [0; 2], minimum: 0, selected: 0, sample: [0; 2],
+            rx: stamp(profiling), action: [0; 2], local_input: [0; 2], minimum: 0, selected: 0, sample: [0; 2],
             preprocess: [0; 3], gpu_ms: None, candidates: Vec::new(),
         };
         let command = line.trim();
         if command == "QUIT" {
+            if let Some(mailbox) = &mut direct { mailbox.stop()?; }
             bridge.stop();
             reply(&mut consumer, json!({"ok":true}), trace, &mut rows, command)?;
             break;
         }
+        if command == "INPUT_FAULT" {
+            ensure!(movement_probe, "fault injection requires the movement probe");
+            direct.as_mut().context("fault injection requires direct control")?.probe_blocked_stop()?;
+            reply(&mut consumer, json!({"ok":true,"error":"mailbox_temp_exists"}), trace, &mut rows, command)?;
+            continue;
+        }
         if let Some(server_command) = command.strip_prefix("STATE ") {
+            let reset = server_command.starts_with("HEADRESET ") || server_command.starts_with("HEADRESETX ");
+            if reset {
+                if let Some(mailbox) = &mut direct { mailbox.stop()?; }
+            }
             trace.action[0] = stamp(profiling);
             let state = bridge.state(server_command)?;
             trace.action[1] = stamp(profiling);
-            if server_command.starts_with("HEADRESET ") || server_command.starts_with("HEADRESETX ") {
+            if reset {
                 last_action = None;
             }
             reply(&mut consumer, json!({"state":state_json(state),"frame_bytes":0}), trace, &mut rows, command)?;
             continue;
         }
-        let action = if command == "FRAME" { None } else if let Some(text) = command.strip_prefix("STEP ") {
+        let sample_state = if command == "FRAME" { false } else if let Some(text) = command.strip_prefix("INPUT ") {
+            ensure!(movement_probe, "input mask requires the movement probe");
+            let mailbox = direct.as_mut().context("input mask requires direct control")?;
+            let bits = text.parse::<u16>()?;
+            let begin = qpc_now()?;
+            if mailbox.publish(bits)? { trace.local_input = [begin, qpc_now()?]; }
+            true
+        } else if let Some(text) = command.strip_prefix("STEP ") {
             let action: usize = text.parse()?;
             ensure!(action <= 4, "unsupported aim-hall action");
-            if last_action != Some(action) {
+            if let Some(mailbox) = &mut direct {
+                let bits = if action == 0 { 0 } else { 1 << (action - 1) };
+                let begin = qpc_now()?;
+                if mailbox.publish(bits)? { trace.local_input = [begin, qpc_now()?]; }
+            } else if last_action != Some(action) {
                 trace.action[0] = stamp(profiling);
                 bridge.state(&format!("STEP {action}"))?;
                 trace.action[1] = stamp(profiling);
                 last_action = Some(action);
             }
-            Some(action)
+            true
         } else { bail!("unknown capture command: {command}"); };
         let minimum = qpc_now()?;
         trace.minimum = minimum;
@@ -187,13 +228,18 @@ fn main() -> Result<()> {
         ensure!(frame.sequence > previous_sequence, "duplicate frame");
         previous_sequence = frame.sequence;
         let mut response = json!({"frame_bytes":0});
-        if action.is_some() {
+        if sample_state {
             trace.sample[0] = stamp(profiling);
             let state = bridge.state("SAMPLE")?;
             trace.sample[1] = stamp(profiling);
             response["state"] = state_json(state);
             if state.ms >= ATTEMPT_MS {
-                if last_action != Some(0) { bridge.state("STEP 0")?; last_action = Some(0); }
+                if let Some(mailbox) = &mut direct {
+                    mailbox.stop()?;
+                } else if last_action != Some(0) {
+                    bridge.state("STEP 0")?;
+                    last_action = Some(0);
+                }
                 reply(&mut consumer, response, trace, &mut rows, command)?;
                 continue;
             }

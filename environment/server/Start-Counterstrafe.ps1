@@ -8,6 +8,8 @@ param(
     [int]$TrainingPort = 27032,
     [switch]$TimingProbe,
     [switch]$DiagnosticClientControl,
+    [switch]$DiagnosticDirectControl,
+    [switch]$DiagnosticDirectMovement,
     [ValidateRange(1, 1000)]
     [int]$DiagnosticYawRate = 60,
     [ValidateRange(1, 1000)]
@@ -34,6 +36,15 @@ if ($PSBoundParameters.ContainsKey('TimingServerTickrate') -and -not $TimingProb
 }
 if ($DiagnosticClientControl -and -not $TimingProbe) {
     throw '-DiagnosticClientControl requires -TimingProbe.'
+}
+if (($DiagnosticDirectControl -or $DiagnosticDirectMovement) -and -not $TimingProbe) {
+    throw 'Direct diagnostic control options require -TimingProbe.'
+}
+if (($DiagnosticDirectControl -or $DiagnosticDirectMovement) -and -not $AimTraining) {
+    throw 'Direct diagnostic control options require -AimTraining.'
+}
+if (@($DiagnosticClientControl, $DiagnosticDirectControl, $DiagnosticDirectMovement | Where-Object { $_ }).Count -gt 1) {
+    throw 'Select only one diagnostic control mode.'
 }
 $projectPath = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $serverPath = Join-Path $projectPath 'work/cs16/server'
@@ -148,6 +159,12 @@ if ($AimTraining) {
         $serverArgs += @('+localinfo', 'aim_hall_diag_pitchrate', "$DiagnosticPitchRate")
         if ($DiagnosticClientControl) {
             $serverArgs += @('+localinfo', 'aim_hall_diag_client_control', '1')
+        }
+        if ($DiagnosticDirectControl) {
+            $serverArgs += @('+localinfo', 'aim_hall_diag_direct_control', '1')
+        }
+        if ($DiagnosticDirectMovement) {
+            $serverArgs += @('+localinfo', 'aim_hall_diag_direct_movement', '1')
         }
     }
 } elseif ($Training) {

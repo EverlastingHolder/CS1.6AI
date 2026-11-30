@@ -53,9 +53,9 @@ def client_trace(path, hz):
         data = stream.read(count * record_size)
     require(len(data) == count * record_size, "truncated client trace")
     by_thread = defaultdict(list)
-    moves, publications = [], {}
+    moves, motion_inputs, publications = [], [], {}
     for offset in range(0, len(data), record_size):
-        committed, event, thread, flags, begin, end, pitch, yaw, _ = record.unpack_from(data, offset)
+        committed, event, thread, flags, begin, end, pitch, yaw, third = record.unpack_from(data, offset)
         require(committed and 0 < begin <= end, "invalid client row")
         if event == 5:
             require(flags not in publications, "reused publication key")
@@ -65,10 +65,13 @@ def client_trace(path, hz):
                 by_thread[thread].append((end, pitch, yaw))
             elif flags & 2:
                 moves.append((end, pitch, yaw, bool(flags & 4)))
+        if event == 7 and flags & 3 == 3:
+            require(all(math.isfinite(value) for value in (pitch, yaw, third)), "invalid movement command")
+            motion_inputs.append((end, pitch, yaw, third, flags >> 8 & 0xFFFF))
     require(moves and by_thread and publications, "missing client events")
     for events in by_thread.values():
         events.sort()
-    return pid, sorted(moves), by_thread, publications
+    return pid, sorted(moves), by_thread, publications, sorted(motion_inputs)
 
 
 def server_trace(path, pairs, to_ms):
@@ -136,12 +139,14 @@ def first_angle_effect(previous, events, axis_index, sign, ms, threshold=0.10):
 
 
 def summarize_group(group, counts):
+    eligible = counts["trials"] - counts["effect_ineligible"]
     return {
         "counts": dict(counts),
         **{name: stats(values) for name, values in group.items()},
         "effect_observation": {
-            name: {"detected": len(group.get(name, ())),
-                   "unresolved_in_window": counts["trials"] - len(group.get(name, ()))}
+            name: {"eligible": eligible, "ineligible": counts["effect_ineligible"],
+                   "detected": len(group.get(name, ())),
+                   "unresolved_in_window": eligible - len(group.get(name, ()))}
             for name in ("usercmd_effect_ms", "camera_effect_ms", "visual_effect_ms")
         },
     }
@@ -153,10 +158,15 @@ def summarize(directory, expected_mode):
     hz = header["qpc_hz"]
     require(hz > 0, "invalid QPC frequency")
     ms = lambda ticks: ticks * 1000 / hz
-    pid, commands, camera, events = client_trace(directory / "timing-client.bin", hz)
+    pid, commands, camera, events, _ = client_trace(directory / "timing-client.bin", hz)
     command_times = [event[0] for event in commands]
     camera_times = {thread: [row[0] for row in rows] for thread, rows in camera.items()}
     steps, reset_targets, server_period, epoch = server_trace(directory / "timing_server.csv", pairs, ms)
+    direct = expected_mode == "direct"
+    timing_key = "local_input" if direct else "action"
+    if direct:
+        require(all(pairs[i][0]["command"] == "STATE STEP 0" for i in steps),
+                "direct matrix sent action STEP to HLDS")
     pixels = memoryview((directory / "telemetry-luma.bin").read_bytes())
     trials = defaultdict(lambda: defaultdict(list))
     resets = {}
@@ -214,10 +224,10 @@ def summarize(directory, expected_mode):
             previous = segments[segment - 1][-1]
             index, first, r, f, _, _ = frames[0]
             kind = first["control_kind"]
-            start, ack = r["action"]
-            finish = segments[segment + 1][0][2]["action"][0]
+            start, ack = r[timing_key]
+            finish = segments[segment + 1][0][2][timing_key][0]
             require(0 < start <= ack and finish > start, "invalid command boundaries")
-            step = steps[index]
+            step = steps[index] if not direct else {}
             action = int(first["command"].split()[-1])
             sign = (1 if action in (1, 4) else -1) if action else 0
             key = f"{axis}.{kind}"
@@ -232,10 +242,11 @@ def summarize(directory, expected_mode):
             if old_sign and not prior_motion:
                 count["prior_direction_unresolved"] += 1
             result["duration_ms"].append(ms(finish - start))
-            result["ack_ms"].append(ms(ack - start))
+            result["file_publish_ms" if direct else "ack_ms"].append(ms(ack - start))
             result["first_frame_ms"].append(ms(first["ready"] - start))
-            accepted = step["STEP_ACCEPTED"]
-            result["server_accept_to_postthink_ticks"].append(step["POSTTHINK_ACK"]["frame"] - accepted["frame"])
+            accepted = step.get("STEP_ACCEPTED")
+            if accepted:
+                result["server_accept_to_postthink_ticks"].append(step["POSTTHINK_ACK"]["frame"] - accepted["frame"])
             for event in ("FIRST_INTEGRATE", "STUFF_CMD_SENT"):
                 if event not in step:
                     continue
@@ -250,6 +261,8 @@ def summarize(directory, expected_mode):
             commands_in_window.extend(commands[lo:hi])
             current = [row[4] for row in frames if start <= row[4][0] < finish]
             admissible = sign != 0 or prior_motion
+            if not admissible:
+                count["effect_ineligible"] += 1
             move_effect = first_angle_effect(commands[lo - 1] if lo else None, commands[lo:hi],
                                              axis_index, sign, ms) if admissible else None
             camera_effect = first_angle_effect(previous[4], current, axis_index, sign, ms) if admissible else None
@@ -322,6 +335,7 @@ def summarize(directory, expected_mode):
         "swaps_without_publication": swaps - publications,
         "publications_without_delivered_frame": publications - pixel_index,
         "server_relay_marks": emitted,
+        "server_step_requests": len(steps),
         "server_clock_alignment_width_ms": epoch[1] - epoch[0] if epoch is not None else None,
         "foreground_usercmd": sum(event[3] for event in commands_in_window),
         "active_usercmd": len(commands_in_window),
@@ -332,9 +346,77 @@ def summarize(directory, expected_mode):
     }
 
 
+def summarize_movement(directory):
+    header, *consumer = read_jsonl(directory / "consumer.jsonl")
+    pairs = list(zip(consumer, read_jsonl(directory / "receiver.jsonl"), strict=True))
+    hz = header["qpc_hz"]
+    ms = lambda ticks: ticks * 1000 / hz
+    pid, angles, _, _, commands = client_trace(directory / "timing-client.bin", hz)
+    require(commands, "movement logger did not record valid active usercmd")
+    steps, _, period, epoch = server_trace(directory / "timing_server.csv", pairs, ms)
+    require(epoch is not None, "server clock alignment unavailable")
+    require(all(pairs[i][0]["command"] == "STATE STEP 0" and "STUFF_CMD_SENT" not in r
+                for i, r in steps.items()), "direct probe used a server input relay")
+    with (directory / "timing_server.csv").open(encoding="utf-8") as stream:
+        server = [(int(r["tickcount_raw"]) + sum(epoch) / 2,
+                   tuple(float(r[f"origin_{axis}"]) for axis in "xyz"),
+                   tuple(float(r[f"velocity_{axis}"]) for axis in "xyz"))
+                  for r in csv.DictReader(stream) if r["event"] == "POSTTHINK_APPLIED"]
+    phases = defaultdict(list)
+    for c, r in pairs:
+        require(c["command"] == r["command"] and c["sequence"] == r["sequence"], "movement trace join mismatch")
+        if "movement_phase" in c:
+            phases[c["movement_phase"]].append((c, r))
+    result = {}
+    starts = [(label, rows[0][1]["local_input"][0] or rows[0][0]["send"])
+              for label, rows in phases.items()]
+    starts.append(("", phases["final_stop"][-1][0]["hip"][-1]))
+    for (phase, begin), (_, end) in zip(starts, starts[1:]):
+        rows = [row for row in commands if begin <= row[0] < end]
+        positions = [row for row in server if ms(begin) <= row[0] < ms(end)]
+        views = [row for row in angles if begin <= row[0] < end]
+        publications = [r["local_input"][1] for _, r in phases[phase] if r["local_input"][1]]
+        result[phase] = {
+            "qpc": [begin, end],
+            "duration_ms": ms(end - begin), "usercmds": len(rows), "game_position_samples": len(positions),
+            "local_publications": len(publications), "last_local_publication_qpc": max(publications, default=None),
+            "forward_positive": sum(row[1] > 1 for row in rows), "forward_negative": sum(row[1] < -1 for row in rows),
+            "right_positive": sum(row[2] > 1 for row in rows),
+            "forward_and_right": sum(row[1] > 1 and row[2] > 1 for row in rows),
+            "yaw_delta_deg": angle_delta(views[-1][2], views[0][2]) if views else None,
+            "origin_first": positions[0][1] if positions else None,
+            "origin_last": positions[-1][1] if positions else None,
+            "distance_xy": math.dist(positions[0][1][:2], positions[-1][1][:2]) if positions else None,
+            "speed_last": math.hypot(*positions[-1][2][:2]) if positions else None,
+            "last_move": list(rows[-1][1:4]) if rows else None,
+        }
+    writer_stall = result["writer_stall"]
+    lease_start = result["before_writer_stall"]["last_local_publication_qpc"]
+    require(lease_start and not writer_stall["local_publications"], "writer stall not isolated")
+    samples = [row for row in commands if lease_start <= row[0] < writer_stall["qpc"][1]]
+    active = next((i for i, row in enumerate(samples) if abs(row[1]) > 1), None)
+    released = next((row[0] for row in samples[active + 1:] if all(abs(x) <= 1 for x in row[1:4])),
+                    None) if active is not None else None
+    stall_tail = [row for row in angles if ms(writer_stall["qpc"][1] - row[0]) >= 0
+                  and ms(writer_stall["qpc"][1] - row[0]) <= 150]
+    before_f = phases["settle"][0][1]["candidates"][-1]
+    after_f = phases["final_stop"][-1][1]["candidates"][-1]
+    return {
+        "pid": pid, "server_step_requests": len(steps), "game_period_ms": period,
+        "observed_swap_fps": (after_f["swap"] - before_f["swap"]) * 1000 / ms(after_f["ready"] - before_f["ready"]),
+        "foreground_usercmd": sum(row[3] for row in angles), "active_usercmd": len(angles),
+        "clock_alignment_width_ms": epoch[1] - epoch[0],
+        "stall_last_publish_to_movement_release_ms": ms(released - lease_start) if released else None,
+        "stall_tail_yaw_delta_deg": angle_delta(stall_tail[-1][2], stall_tail[0][2]) if stall_tail else None,
+        "blocked_stop_publish_tested": "failed_stop_publish" in result,
+        "phases": result,
+    }
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--mode", choices=("server", "client"), required=True)
+    parser.add_argument("--mode", choices=("server", "client", "direct", "direct-movement"), required=True)
     args = parser.parse_args()
-    print(json.dumps(summarize(args.directory, args.mode), indent=2))
+    output = summarize_movement(args.directory) if args.mode == "direct-movement" else summarize(args.directory, args.mode)
+    print(json.dumps(output, indent=2))

@@ -6,12 +6,17 @@ use serde_json::json;
 use std::time::{Duration, Instant};
 
 pub(super) fn run(probe: &mut TimingProbe<'_>, repeats: usize, images: &mut Vec<u8>) -> Result<()> {
+    let direct = std::env::var_os("CS16_CAPTURE_DIRECT_INBOX").is_some();
+    if std::env::var_os("CS16_CAPTURE_DIRECT_MOVEMENT").is_some() {
+        return movement(probe);
+    }
     let mut bgra = vec![0; probe.bytes];
     probe.trace.phase = "control";
     for (trial, action) in (1..=4).cycle().take(4 * repeats).enumerate() {
         probe.reset()?;
         let reset = probe.trace.rows.last_mut().context("missing control reset trace")?;
         reset["control_trial"] = json!(trial);
+        if direct { probe.trace.request(probe.reader, "STATE STEP 0")?; }
         let opposite = if action % 2 == 0 { action - 1 } else { action + 1 };
         let schedule = [
             ("settle", 0, 180),
@@ -42,6 +47,46 @@ pub(super) fn run(probe: &mut TimingProbe<'_>, repeats: usize, images: &mut Vec<
                 if Instant::now() >= deadline {
                     break;
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn movement(probe: &mut TimingProbe<'_>) -> Result<()> {
+    probe.trace.phase = "movement";
+    for (label, command, ms) in [
+        ("reset", "STATE HEADRESET 1", 0),
+        ("start", "STATE STEP 0", 0),
+        ("settle", "INPUT 0", 200),
+        ("forward", "INPUT 16", 300),
+        ("chord", "INPUT 145", 300), // left turn + forward + right strafe
+        ("stop", "INPUT 0", 650),
+        ("back", "INPUT 32", 240),
+        ("reset_while_held", "STATE HEADRESET 1", 0),
+        ("start_after_reset", "STATE STEP 0", 0),
+        ("after_reset", "FRAME", 250),
+        ("before_writer_stall", "INPUT 17", 260),
+        ("failed_stop_publish", "INPUT_FAULT", 0),
+        ("writer_stall", "FRAME", 850), // retain the last file and observe the lease expire
+        ("resumed", "INPUT 144", 260),
+        ("final_stop", "INPUT 0", 650),
+    ] {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        loop {
+            if command == "INPUT_FAULT" {
+                let response = probe.trace.request(probe.reader, command)?;
+                anyhow::ensure!(response["ok"] == true && response["error"] == "mailbox_temp_exists",
+                    "mailbox fault was not reproduced");
+            } else if command.starts_with("STATE ") {
+                probe.trace.request(probe.reader, command)?;
+            } else {
+                probe.frame(command)?;
+            }
+            let row = probe.trace.rows.last_mut().context("missing movement probe row")?;
+            row["movement_phase"] = json!(label);
+            if Instant::now() >= deadline {
+                break;
             }
         }
     }
