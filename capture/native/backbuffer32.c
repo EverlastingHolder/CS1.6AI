@@ -9,6 +9,8 @@
 
 #include "backbuffer_protocol.h"
 #include "MinHook.h"
+#include "client_timing.h"
+#include "diagnostic_pacing.h"
 
 #ifndef GL_BGRA
 #define GL_BGRA 0x80E1
@@ -156,6 +158,8 @@ static BOOL try_open_mapping(void)
                 profile, FILE_MAP_WRITE, 0, 0, sizeof(BackbufferProfile));
             CloseHandle(profile);
         }
+        diagnostic_prepare_pacing();
+        ClientTimingInitialize();
         g_mutex_handle = mutex;
         g_header = header;
         CloseHandle(mapping);
@@ -611,6 +615,8 @@ static void produce_gpu_frame(HDC dc, LONG mode, LONG swap)
             g_profile->qpc[i] = timings[i].QuadPart;
     }
     ReleaseMutex(g_mutex_handle);
+    if (ClientTimingEnabled())
+        ClientTimingRecordPublication((DWORD)sequence, ready.QuadPart);
     return;
 
 fail_locked:
@@ -698,7 +704,11 @@ static BOOL capture_before_swap(HDC dc)
     LONG enabled;
     if (!try_open_mapping()) return FALSE;
     enabled = InterlockedCompareExchange(&g_header->enabled, 0, 0);
-    if (enabled != 1 && enabled != 2 && enabled != 3 && enabled != BACKBUFFER_CNN_MODE) return FALSE;
+    if (enabled != 1 && enabled != 2 && enabled != 3 && enabled != BACKBUFFER_CNN_MODE) {
+        if (enabled == 0 && ClientTimingEnabled()) ClientTimingFlush();
+        return FALSE;
+    }
+    if (ClientTimingEnabled()) ClientTimingTryInstall();
 
     /* Swaps is deliberately atomic and outside the pixel-copy mutex so a
        contended receiver never stalls the game or hides an observed swap. */
@@ -711,12 +721,14 @@ static BOOL capture_before_swap(HDC dc)
 static BOOL WINAPI hooked_swap_buffers(HDC dc)
 {
     BOOL result;
+    BOOL captured = FALSE;
     BOOL guarded = g_tls_index != TLS_OUT_OF_INDEXES &&
                    TlsGetValue(g_tls_index) != NULL;
     if (guarded) return g_real_swap_buffers != NULL ? g_real_swap_buffers(dc) : FALSE;
     if (g_tls_index != TLS_OUT_OF_INDEXES) TlsSetValue(g_tls_index, (LPVOID)1);
-    if (wglGetCurrentContext() != NULL) capture_before_swap(dc);
+    if (wglGetCurrentContext() != NULL) captured = capture_before_swap(dc);
     result = g_real_swap_buffers != NULL ? g_real_swap_buffers(dc) : FALSE;
+    if (result && captured && diagnostic_pacing_enabled()) diagnostic_pace_after_swap();
     if (g_tls_index != TLS_OUT_OF_INDEXES) TlsSetValue(g_tls_index, NULL);
     return result;
 }
@@ -724,12 +736,14 @@ static BOOL WINAPI hooked_swap_buffers(HDC dc)
 static BOOL WINAPI hooked_wgl_swap_buffers(HDC dc)
 {
     BOOL result;
+    BOOL captured = FALSE;
     BOOL guarded = g_tls_index != TLS_OUT_OF_INDEXES &&
                    TlsGetValue(g_tls_index) != NULL;
     if (guarded) return g_real_wgl_swap_buffers != NULL ? g_real_wgl_swap_buffers(dc) : FALSE;
     if (g_tls_index != TLS_OUT_OF_INDEXES) TlsSetValue(g_tls_index, (LPVOID)1);
-    if (wglGetCurrentContext() != NULL) capture_before_swap(dc);
+    if (wglGetCurrentContext() != NULL) captured = capture_before_swap(dc);
     result = g_real_wgl_swap_buffers != NULL ? g_real_wgl_swap_buffers(dc) : FALSE;
+    if (result && captured && diagnostic_pacing_enabled()) diagnostic_pace_after_swap();
     if (g_tls_index != TLS_OUT_OF_INDEXES) TlsSetValue(g_tls_index, NULL);
     return result;
 }

@@ -1,0 +1,372 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include "MinHook.h"
+#include "client_timing.h"
+
+#define CLIENT_TIMING_CAPACITY 1000000u
+#define CLIENT_TIMING_VERSION 1u
+#define CLIENT_TIMING_MAGIC "CS16CTM1"
+
+enum ClientTimingRecordFlags {
+    CLIENT_RECORD_HAS_VIEW_ANGLES = 1,
+};
+
+#pragma pack(push, 8)
+typedef struct ClientTimingHeader {
+    char magic[8];
+    DWORD version;
+    DWORD header_bytes;
+    DWORD record_bytes;
+    DWORD capacity;
+    volatile LONG published_records;
+    volatile LONG next_record;
+    volatile LONG dropped_records;
+    volatile LONG exports_found;
+    volatile LONG hooks_installed;
+    volatile LONG setup_error;
+    DWORD process_id;
+    DWORD flags;
+    ULONGLONG qpc_frequency;
+} ClientTimingHeader;
+
+typedef struct ClientTimingRecord {
+    volatile LONG committed;
+    DWORD event;
+    DWORD thread_id;
+    DWORD flags;
+    LONGLONG qpc_start;
+    LONGLONG qpc_end;
+    float view_angles[3];
+} ClientTimingRecord;
+#pragma pack(pop)
+
+_Static_assert(sizeof(ClientTimingHeader) == 64, "client timing header layout");
+_Static_assert(sizeof(ClientTimingRecord) == 48, "client timing record layout");
+
+/*
+ * Valve's x86 client DLL callbacks use the default C calling convention.
+ * Only the ABI-stable ref_params prefix is named here because the hook reads
+ * just viewangles. Entity/client data payloads are intentionally opaque.
+ */
+typedef struct RefParamsPrefix {
+    float vieworg[3];
+    float viewangles[3];
+} RefParamsPrefix;
+
+_Static_assert(offsetof(RefParamsPrefix, viewangles) == 12,
+               "Valve ref_params viewangles prefix layout");
+
+typedef void (__cdecl *CalcRefdefFn)(RefParamsPrefix *params);
+typedef void (__cdecl *ProcessPlayerStateFn)(void *destination, const void *source);
+typedef void (__cdecl *TransferLocalOverridesFn)(void *state, const void *client);
+typedef void (__cdecl *PostRunCmdFn)(void *from, void *to, void *command,
+                                     int runfuncs, double time, unsigned int random_seed);
+
+typedef struct ClientTimingState {
+    HANDLE file;
+    HANDLE mapping;
+    BYTE *view;
+    ClientTimingHeader *header;
+    ClientTimingRecord *records;
+    volatile LONG initialized;
+    volatile LONG flushed;
+    volatile LONG active_writers;
+    volatile LONG refdef_state;
+    volatile LONG process_state_state;
+    volatile LONG transfer_state;
+    volatile LONG post_run_cmd_state;
+    BOOL post_run_cmd_enabled;
+    CalcRefdefFn original_refdef;
+    ProcessPlayerStateFn original_process_state;
+    TransferLocalOverridesFn original_transfer;
+    PostRunCmdFn original_post_run_cmd;
+} ClientTimingState;
+
+static ClientTimingState g_client_timing = {0};
+
+static LONGLONG qpc_now(void)
+{
+    LARGE_INTEGER value;
+    QueryPerformanceCounter(&value);
+    return value.QuadPart;
+}
+
+static void try_publish_records(LONG ticket)
+{
+    ClientTimingHeader *header = g_client_timing.header;
+    if (header == NULL) return;
+
+    for (;;) {
+        LONG published = InterlockedCompareExchange(&header->published_records, 0, 0);
+        if ((DWORD)published >= header->capacity) return;
+        if (InterlockedCompareExchange(&g_client_timing.records[published].committed, 0, 0) == 0) {
+            return;
+        }
+        if (InterlockedCompareExchange(&header->published_records, published + 1, published) == published) {
+            if (published >= ticket) return;
+        }
+    }
+}
+
+static void record_event(DWORD event, LONGLONG started, LONGLONG ended,
+                         DWORD flags, const float *angles)
+{
+    ClientTimingHeader *header = g_client_timing.header;
+    LONG ticket;
+    ClientTimingRecord *record = NULL;
+    if (header == NULL) return;
+    InterlockedIncrement(&g_client_timing.active_writers);
+    if (InterlockedCompareExchange(&g_client_timing.flushed, 0, 0) != 0) goto done;
+
+    ticket = InterlockedIncrement(&header->next_record) - 1;
+    if ((DWORD)ticket >= header->capacity) {
+        InterlockedIncrement(&header->dropped_records);
+        goto done;
+    }
+
+    record = &g_client_timing.records[ticket];
+    record->event = event;
+    record->thread_id = GetCurrentThreadId();
+    record->flags = flags;
+    record->qpc_start = started;
+    record->qpc_end = ended;
+    if (angles != NULL) {
+        record->view_angles[0] = angles[0];
+        record->view_angles[1] = angles[1];
+        record->view_angles[2] = angles[2];
+    }
+    MemoryBarrier();
+    InterlockedExchange(&record->committed, 1);
+    try_publish_records(ticket);
+done:
+    InterlockedDecrement(&g_client_timing.active_writers);
+}
+
+static void __cdecl hooked_calc_refdef(RefParamsPrefix *params)
+{
+    float angles[3] = {0.0f, 0.0f, 0.0f};
+    if (InterlockedCompareExchange(&g_client_timing.flushed, 0, 0) != 0) {
+        if (g_client_timing.original_refdef != NULL) g_client_timing.original_refdef(params);
+        return;
+    }
+    LONGLONG started = qpc_now();
+    if (params != NULL) {
+        angles[0] = params->viewangles[0];
+        angles[1] = params->viewangles[1];
+        angles[2] = params->viewangles[2];
+    }
+    if (g_client_timing.original_refdef != NULL) {
+        g_client_timing.original_refdef(params);
+    }
+    if (params != NULL) {
+        angles[0] = params->viewangles[0];
+        angles[1] = params->viewangles[1];
+        angles[2] = params->viewangles[2];
+    }
+    record_event(CLIENT_EVENT_REFDEF, started, qpc_now(),
+                 params != NULL ? CLIENT_RECORD_HAS_VIEW_ANGLES : 0, angles);
+}
+
+static void __cdecl hooked_process_player_state(void *destination, const void *source)
+{
+    if (InterlockedCompareExchange(&g_client_timing.flushed, 0, 0) != 0) {
+        if (g_client_timing.original_process_state != NULL)
+            g_client_timing.original_process_state(destination, source);
+        return;
+    }
+    LONGLONG started = qpc_now();
+    if (g_client_timing.original_process_state != NULL) {
+        g_client_timing.original_process_state(destination, source);
+    }
+    record_event(CLIENT_EVENT_PROCESS_PLAYER_STATE, started, qpc_now(), 0, NULL);
+}
+
+static void __cdecl hooked_transfer_local_overrides(void *state, const void *client)
+{
+    if (InterlockedCompareExchange(&g_client_timing.flushed, 0, 0) != 0) {
+        if (g_client_timing.original_transfer != NULL)
+            g_client_timing.original_transfer(state, client);
+        return;
+    }
+    LONGLONG started = qpc_now();
+    if (g_client_timing.original_transfer != NULL) {
+        g_client_timing.original_transfer(state, client);
+    }
+    record_event(CLIENT_EVENT_TXFER_LOCAL_OVERRIDES, started, qpc_now(), 0, NULL);
+}
+
+static void __cdecl hooked_post_run_cmd(void *from, void *to, void *command,
+                                        int runfuncs, double time,
+                                        unsigned int random_seed)
+{
+    if (InterlockedCompareExchange(&g_client_timing.flushed, 0, 0) != 0) {
+        if (g_client_timing.original_post_run_cmd != NULL)
+            g_client_timing.original_post_run_cmd(from, to, command, runfuncs, time, random_seed);
+        return;
+    }
+    LONGLONG started = qpc_now();
+    if (g_client_timing.original_post_run_cmd != NULL) {
+        g_client_timing.original_post_run_cmd(from, to, command, runfuncs, time, random_seed);
+    }
+    record_event(CLIENT_EVENT_POST_RUN_CMD, started, qpc_now(), 0, NULL);
+}
+
+static void install_callback(HMODULE client, const char *name, LPVOID detour,
+                             volatile LONG *state, LPVOID *original, LONG flag)
+{
+    LPVOID target;
+    MH_STATUS status;
+    ClientTimingHeader *header = g_client_timing.header;
+
+    if (InterlockedCompareExchange(state, 0, 0) != 0) return;
+    target = (LPVOID)GetProcAddress(client, name);
+    if (target == NULL) {
+        if (header != NULL) InterlockedOr(&header->setup_error, (LONG)flag);
+        InterlockedExchange(state, -1);
+        return;
+    }
+    if (header != NULL) InterlockedOr(&header->exports_found, (LONG)flag);
+
+    status = MH_CreateHook(target, detour, original);
+    if (status == MH_OK) status = MH_EnableHook(target);
+    if (status == MH_OK) {
+        InterlockedOr(state, 1);
+        if (header != NULL) InterlockedOr(&header->hooks_installed, (LONG)flag);
+    } else {
+        if (header != NULL) InterlockedOr(&header->setup_error, (LONG)(flag << 16));
+        InterlockedExchange(state, -1);
+    }
+}
+
+void ClientTimingInitialize(void)
+{
+    WCHAR path[MAX_PATH];
+    DWORD path_length;
+    LARGE_INTEGER size;
+    LARGE_INTEGER frequency;
+    HANDLE file;
+    HANDLE mapping;
+    BYTE *view;
+    DWORD post_run_cmd_length;
+    WCHAR post_run_cmd[8];
+
+    if (InterlockedCompareExchange(&g_client_timing.initialized, 1, 0) != 0) return;
+    path_length = GetEnvironmentVariableW(L"CS16_CAPTURE_CLIENT_TIMING", path, ARRAYSIZE(path));
+    if (path_length == 0 || path_length >= ARRAYSIZE(path)) {
+        InterlockedExchange(&g_client_timing.initialized, 2);
+        return;
+    }
+
+    size.QuadPart = sizeof(ClientTimingHeader) +
+                    (ULONGLONG)CLIENT_TIMING_CAPACITY * sizeof(ClientTimingRecord);
+    file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                       CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) {
+        OutputDebugStringW(L"CS16 client timing: could not create requested log file\n");
+        InterlockedExchange(&g_client_timing.initialized, -1);
+        return;
+    }
+    if (!SetFilePointerEx(file, size, NULL, FILE_BEGIN) || !SetEndOfFile(file)) {
+        CloseHandle(file);
+        OutputDebugStringW(L"CS16 client timing: could not preallocate log file\n");
+        InterlockedExchange(&g_client_timing.initialized, -1);
+        return;
+    }
+    mapping = CreateFileMappingW(file, NULL, PAGE_READWRITE, 0, 0, NULL);
+    if (mapping == NULL) {
+        CloseHandle(file);
+        OutputDebugStringW(L"CS16 client timing: could not map log file\n");
+        InterlockedExchange(&g_client_timing.initialized, -1);
+        return;
+    }
+    view = (BYTE *)MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0);
+    if (view == NULL) {
+        CloseHandle(mapping);
+        CloseHandle(file);
+        OutputDebugStringW(L"CS16 client timing: could not map log view\n");
+        InterlockedExchange(&g_client_timing.initialized, -1);
+        return;
+    }
+
+    memset(view, 0, (size_t)size.QuadPart);
+    g_client_timing.file = file;
+    g_client_timing.mapping = mapping;
+    g_client_timing.view = view;
+    g_client_timing.header = (ClientTimingHeader *)view;
+    g_client_timing.records = (ClientTimingRecord *)(view + sizeof(ClientTimingHeader));
+    QueryPerformanceFrequency(&frequency);
+    memcpy(g_client_timing.header->magic, CLIENT_TIMING_MAGIC, 8);
+    g_client_timing.header->version = CLIENT_TIMING_VERSION;
+    g_client_timing.header->header_bytes = sizeof(ClientTimingHeader);
+    g_client_timing.header->record_bytes = sizeof(ClientTimingRecord);
+    g_client_timing.header->capacity = CLIENT_TIMING_CAPACITY;
+    g_client_timing.header->process_id = GetCurrentProcessId();
+    g_client_timing.header->qpc_frequency = (ULONGLONG)frequency.QuadPart;
+
+    post_run_cmd_length = GetEnvironmentVariableW(
+        L"CS16_CAPTURE_CLIENT_TIMING_POSTRUNCMD", post_run_cmd, ARRAYSIZE(post_run_cmd));
+    g_client_timing.post_run_cmd_enabled =
+        post_run_cmd_length > 0 && post_run_cmd_length < ARRAYSIZE(post_run_cmd) &&
+        (post_run_cmd[0] == L'1' || post_run_cmd[0] == L'y' || post_run_cmd[0] == L'Y');
+    if (g_client_timing.post_run_cmd_enabled) {
+        g_client_timing.header->flags |= CLIENT_TIMING_FLAG_POST_RUN_CMD_ENABLED;
+    }
+    InterlockedExchange(&g_client_timing.initialized, 2);
+}
+
+void ClientTimingTryInstall(void)
+{
+    HMODULE client;
+    ClientTimingHeader *header = g_client_timing.header;
+    if (header == NULL) return;
+    client = GetModuleHandleW(L"client.dll");
+    if (client == NULL) {
+        InterlockedOr(&header->setup_error, 0x40000000L);
+        return;
+    }
+    InterlockedAnd(&header->setup_error, (LONG)~0x40000000L);
+
+    install_callback(client, "V_CalcRefdef", (LPVOID)hooked_calc_refdef,
+                     &g_client_timing.refdef_state,
+                     (LPVOID *)&g_client_timing.original_refdef, CLIENT_TIMING_REFDEF);
+    install_callback(client, "HUD_ProcessPlayerState", (LPVOID)hooked_process_player_state,
+                     &g_client_timing.process_state_state,
+                     (LPVOID *)&g_client_timing.original_process_state,
+                     CLIENT_TIMING_PROCESS_PLAYER_STATE);
+    install_callback(client, "HUD_TxferLocalOverrides", (LPVOID)hooked_transfer_local_overrides,
+                     &g_client_timing.transfer_state,
+                     (LPVOID *)&g_client_timing.original_transfer,
+                     CLIENT_TIMING_TXFER_LOCAL_OVERRIDES);
+    if (g_client_timing.post_run_cmd_enabled) {
+        install_callback(client, "HUD_PostRunCmd", (LPVOID)hooked_post_run_cmd,
+                         &g_client_timing.post_run_cmd_state,
+                         (LPVOID *)&g_client_timing.original_post_run_cmd,
+                         CLIENT_TIMING_POST_RUN_CMD);
+    }
+}
+
+void ClientTimingRecordPublication(DWORD sequence, LONGLONG ready_qpc)
+{
+    if (g_client_timing.header == NULL) return;
+    record_event(CLIENT_EVENT_FRAME_PUBLISHED, ready_qpc, ready_qpc, sequence, NULL);
+}
+
+BOOL ClientTimingEnabled(void)
+{
+    return g_client_timing.header != NULL;
+}
+
+void ClientTimingFlush(void)
+{
+    if (InterlockedCompareExchange(&g_client_timing.flushed, 1, 0) != 0) return;
+    while (InterlockedCompareExchange(&g_client_timing.active_writers, 0, 0) != 0) {
+        SwitchToThread();
+    }
+    if (g_client_timing.view != NULL) {
+        FlushViewOfFile(g_client_timing.view, 0);
+        FlushFileBuffers(g_client_timing.file);
+    }
+}

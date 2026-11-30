@@ -94,6 +94,76 @@ impl Trace {
 
 struct Allocation(*mut c_void);
 impl Drop for Allocation { fn drop(&mut self) { unsafe { hipFree(self.0); } } }
+
+struct TimingProbe<'a> {
+    trace: &'a mut Trace,
+    reader: &'a mut BufReader<TcpStream>,
+    imported: &'a ImportedFrame,
+    destination: &'a Allocation,
+    bytes: usize,
+    width: usize,
+    last_sequence: &'a mut u64,
+}
+
+impl TimingProbe<'_> {
+    fn reset(&mut self) -> Result<()> {
+        let reset = self.trace.request(self.reader, "STATE HEADRESET 1")?;
+        ensure!(reset["state"]["ms"] == 0, "timing reset failed");
+        Ok(())
+    }
+
+    fn frame(&mut self, command: &str) -> Result<()> {
+        let reply = self.trace.request(self.reader, command)?;
+        let sequence = number(&reply, "hip_sequence")?;
+        ensure!(sequence > *self.last_sequence && reply["frame_bytes"] == 0,
+            "invalid frame in timing matrix");
+        *self.last_sequence = sequence;
+        unsafe { self.trace.copy(self.imported, self.destination.0, self.bytes) }
+    }
+
+    fn run(&mut self, images: &mut Vec<u8>) -> Result<()> {
+        let modes = ["timing-step", "timing-frame", "timing-delayed"];
+        for round in 0..6 {
+            for phase in modes.into_iter().cycle().skip(round % modes.len()).take(modes.len()) {
+                self.trace.phase = phase;
+                self.reset()?;
+                self.trace.request(self.reader, "STATE STEP 0")?;
+                for _ in 0..24 {
+                    self.frame(if phase == "timing-step" { "STEP 0" } else { "FRAME" })?;
+                    if phase == "timing-delayed" {
+                        self.trace.request(self.reader, "STATE SAMPLE")?;
+                    }
+                }
+            }
+        }
+        let mut bgra = vec![0; self.bytes];
+        for (trial, (phase, action)) in (0..6)
+            .flat_map(|_| ["timing-hold", "timing-reverse", "timing-alternate"])
+            .flat_map(|phase| (1..=4).map(move |action| (phase, action)))
+            .enumerate()
+        {
+            self.trace.phase = phase;
+            self.reset()?;
+            let opposite = if action % 2 == 0 { action - 1 } else { action + 1 };
+            let mut actions = vec![0];
+            if phase == "timing-reverse" {
+                actions.extend(std::iter::repeat_n(opposite, 6));
+            }
+            actions.extend((0..8).map(|index| {
+                if phase == "timing-alternate" && index % 2 != 0 { opposite } else { action }
+            }));
+            for (index, action) in actions.into_iter().enumerate() {
+                self.frame(&format!("STEP {action}"))?;
+                let row = self.trace.rows.last_mut().context("missing timing row")?;
+                row["trial"] = serde_json::json!(trial);
+                row["index"] = serde_json::json!(index);
+                read_telemetry_luma(self.destination.0, &mut bgra, self.width, images)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 struct Launcher(Child);
 impl Drop for Launcher {
     fn drop(&mut self) {
@@ -149,7 +219,10 @@ fn main() -> Result<()> {
     let mut reader=BufReader::new(stream);
     let profile_path=std::env::var_os("CS16_CAPTURE_PROFILE").map(std::path::PathBuf::from);
     let telemetry_pixels = std::env::var_os("CS16_CAPTURE_TELEMETRY_PIXELS").is_some();
+    let timing_matrix = std::env::var_os("CS16_CAPTURE_TIMING_MATRIX").is_some();
     ensure!(!telemetry_pixels || profile_path.is_some(), "telemetry pixels require profiling");
+    ensure!(!timing_matrix || (profile_path.is_some() && !telemetry_pixels && !verify),
+        "timing matrix requires profiling and its own pixel checks");
     let mut trace=Trace { rows: Vec::new(), enabled: profile_path.is_some(), phase: "performance" };
     let ready=read(&mut reader)?;
     ensure!(ready["ready"]==true && ready["format"]=="BGRA8","invalid ready response");
@@ -193,7 +266,13 @@ fn main() -> Result<()> {
     }
     let measurement_seconds = started.elapsed().as_secs_f64();
     let mut telemetry_images = Vec::new();
-    if trace.enabled {
+    if timing_matrix {
+        let width = usize::try_from(number(&ready, "width")?)?;
+        TimingProbe {
+            trace: &mut trace, reader: &mut reader, imported: &imported,
+            destination: &destination, bytes, width, last_sequence: &mut last_sequence,
+        }.run(&mut telemetry_images)?;
+    } else if trace.enabled {
         // Keep command changes out of the throughput scenario.
         trace.phase = "telemetry";
         let mut bgra = if telemetry_pixels { vec![0; bytes] } else { Vec::new() };
@@ -216,10 +295,14 @@ fn main() -> Result<()> {
     }
     drop(destination);
     imported.close()?;
+    if timing_matrix && std::env::var_os("CS16_CAPTURE_SERVER_TIMING").is_some() {
+        trace.phase = "timing-shutdown";
+        trace.request(&mut reader, "STATE TIMINGDUMP")?;
+    }
     ensure!(trace.request(&mut reader,"QUIT")?["ok"]==true,"quit not acknowledged");
     if let Some(path) = profile_path {
         trace.save(&path.with_file_name("consumer.jsonl"))?;
-        if telemetry_pixels {
+        if telemetry_pixels || timing_matrix {
             std::fs::write(path.with_file_name("telemetry-luma.bin"), telemetry_images)?;
         }
     }

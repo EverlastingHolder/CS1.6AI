@@ -11,6 +11,37 @@
 #define PLAYER_Z 36.0
 #define TURN_RATE 60.0
 #define TORSO_BELOW_EYE 10.0
+#define TIMING_CAPACITY 32768
+
+enum TimingRequestKind
+{
+	TimingNone,
+	TimingStatus,
+	TimingReset,
+	TimingStep,
+	TimingSample,
+	TimingDump
+}
+
+enum TimingEvent
+{
+	TimingFrameEnter = 1,
+	TimingInputPoll,
+	TimingInputRead,
+	TimingParse,
+	TimingStepAccepted,
+	TimingFirstIntegrate,
+	TimingCmdStart,
+	TimingPostThinkAck,
+	TimingPostThinkApplied,
+	TimingSampleParsed,
+	TimingSnapshot,
+	TimingSerialized,
+	TimingQueueWriteFirst,
+	TimingQueueWriteFull,
+	TimingDumpBegin,
+	TimingDumpEnd
+}
 
 enum RequestKind
 {
@@ -40,6 +71,22 @@ new bool:g_reportMiss;
 new g_headStreakMs, g_longestHeadMs;
 new Float:g_view[3];
 new g_trace;
+new bool:g_timingEnabled;
+new g_timingToken[32];
+new g_timingPath[260];
+new g_timingFrameSerial, g_timingRequestSerial, g_timingActiveRequest;
+new TimingRequestKind:g_timingActiveKind;
+new bool:g_timingFirstIntegratePending;
+new g_timingCount, g_timingWritten, g_timingOverflow;
+new g_timingRequest[TIMING_CAPACITY];
+new g_timingMeta[TIMING_CAPACITY];
+new g_timingFrame[TIMING_CAPACITY];
+new g_timingClockRaw[TIMING_CAPACITY];
+new Float:g_timingGameTime[TIMING_CAPACITY];
+new Float:g_timingYaw[TIMING_CAPACITY];
+new Float:g_timingPitch[TIMING_CAPACITY];
+new g_outputTimingRequest;
+new bool:g_timingCmdStartMarked;
 
 public plugin_init()
 {
@@ -61,6 +108,15 @@ public plugin_init()
 		return;
 	}
 	g_trace = create_tr2();
+	new timingProbe[32];
+	get_localinfo("aim_hall_timing_probe", timingProbe, charsmax(timingProbe));
+	g_timingEnabled = timingProbe[0] != 0;
+	if (g_timingEnabled)
+	{
+		copy(g_timingToken, charsmax(g_timingToken), timingProbe);
+		formatex(g_timingPath, charsmax(g_timingPath), "addons/amxmodx/logs/cs16_timing_%s.csv", g_timingToken);
+		server_print("[aim_hall] Timing probe enabled. Dump path: %s", g_timingPath);
+	}
 	register_forward(FM_StartFrame, "on_frame");
 	register_forward(FM_CmdStart, "on_command");
 	RegisterHamPlayer(Ham_Player_PostThink, "on_player_postthink", 1);
@@ -155,6 +211,11 @@ public on_command(id, command, seed)
 		{
 			++g_commandSerial;
 			g_commandSeen = true;
+			if (g_timingEnabled && g_timingActiveKind != TimingNone && !g_timingCmdStartMarked)
+			{
+				timing_mark(TimingCmdStart);
+				g_timingCmdStartMarked = true;
+			}
 		}
 	}
 	if (id == g_target)
@@ -180,9 +241,14 @@ public on_player_postthink(id)
 	set_pev(id, pev_v_angle, g_view);
 	set_pev(id, pev_angles, g_view);
 	set_pev(id, pev_fixangle, 1);
+	if (g_timingEnabled)
+		timing_mark(TimingPostThinkApplied);
 	set_pev(id, pev_velocity, Float:{0.0, 0.0, 0.0});
 	set_pev(id, pev_basevelocity, Float:{0.0, 0.0, 0.0});
 	new Float:now = get_gametime();
+	if (g_timingEnabled && g_timingActiveKind != TimingNone
+		&& g_commandSeen && g_commandSerial > g_pendingCommandSerial)
+		timing_mark(TimingPostThinkAck);
 	new hitgroup = trace_target();
 	if (g_trialStarted)
 	{
@@ -252,6 +318,11 @@ public on_player_postthink(id)
 public on_frame()
 {
 	new Float:now = get_gametime();
+	if (g_timingEnabled)
+	{
+		++g_timingFrameSerial;
+		timing_mark_at(TimingFrameEnter, now);
+	}
 	if (g_lastFrameTime > 0.0)
 	{
 		new Float:dt = now - g_lastFrameTime;
@@ -276,6 +347,11 @@ public on_frame()
 				g_view[0] = 89.0;
 			if (g_view[0] < -89.0)
 				g_view[0] = -89.0;
+			if (g_timingEnabled && g_timingFirstIntegratePending)
+			{
+				timing_mark_at(TimingFirstIntegrate, now);
+				g_timingFirstIntegratePending = false;
+			}
 		}
 	}
 	g_lastFrameTime = now;
@@ -297,7 +373,11 @@ public on_frame()
 		return FMRES_IGNORED;
 	}
 	if (socket_is_readable(g_socket, 0))
+	{
+		if (g_timingEnabled)
+			timing_mark_at(TimingInputPoll, now);
 		read_input();
+	}
 	if (g_socket != -1)
 		flush_output();
 	return FMRES_IGNORED;
@@ -333,6 +413,8 @@ read_input()
 		close_bridge();
 		return;
 	}
+	if (g_timingEnabled)
+		timing_mark(TimingInputRead);
 	for (new i = 0; i < count; ++i)
 	{
 		if (bytes[i] == '^r')
@@ -367,6 +449,27 @@ bool:handle_input()
 		first, charsmax(first),
 		second, charsmax(second),
 		third, charsmax(third));
+	if (g_timingEnabled)
+	{
+		++g_timingRequestSerial;
+		g_timingActiveRequest = g_timingRequestSerial;
+		g_timingActiveKind = TimingNone;
+		g_timingCmdStartMarked = false;
+		if (equal(command, "STATUS")) g_timingActiveKind = TimingStatus;
+		else if (equal(command, "RESET") || equal(command, "HEADRESET") || equal(command, "HEADRESETX")) g_timingActiveKind = TimingReset;
+		else if (equal(command, "STEP")) g_timingActiveKind = TimingStep;
+		else if (equal(command, "SAMPLE")) g_timingActiveKind = TimingSample;
+		else if (equal(command, "TIMINGDUMP")) g_timingActiveKind = TimingDump;
+		timing_mark(TimingParse);
+	}
+	if (equal(command, "TIMINGDUMP") && fields == 1)
+	{
+		if (!g_timingEnabled)
+			return false;
+		timing_dump();
+		send_state();
+		return true;
+	}
 	if (equal(command, "STATUS") && fields == 1)
 	{
 		send_status();
@@ -416,6 +519,11 @@ bool:handle_input()
 		if (action < 0 || action > 8 || !g_client || !is_user_alive(g_client) || !g_target || !is_user_alive(g_target))
 			return false;
 		g_action = action;
+		if (g_timingEnabled)
+		{
+			timing_mark(TimingStepAccepted);
+			g_timingFirstIntegratePending = action != 0;
+		}
 		g_request = RequestStep;
 		g_pendingCommandSerial = g_commandSerial;
 		g_commandSeen = false;
@@ -425,6 +533,8 @@ bool:handle_input()
 	{
 		if (!g_client || !is_user_alive(g_client) || !g_target || !is_user_alive(g_target))
 			return false;
+		if (g_timingEnabled)
+			timing_mark(TimingSampleParsed);
 		send_state();
 		return true;
 	}
@@ -551,6 +661,8 @@ send_status()
 send_state()
 {
 	new response[192];
+	if (g_timingEnabled)
+		timing_mark(TimingSnapshot);
 	if (g_reportMiss)
 		formatex(response, charsmax(response), "STATE %d %.3f %.3f %d %d %d %d %d %d %d^n",
 			max(elapsed_ms(), g_lastScoredMs), g_view[1], g_view[0], g_rawHitgroup,
@@ -563,12 +675,15 @@ send_state()
 		formatex(response, charsmax(response), "STATE %d %.3f %.3f %d %d %d %d^n",
 			max(elapsed_ms(), g_lastScoredMs), g_view[1], g_view[0], g_rawHitgroup,
 			g_legsMs, g_bodyMs, g_headMs);
+	if (g_timingEnabled)
+		timing_mark(TimingSerialized);
 	queue_text(response);
 }
 queue_text(const message[])
 {
 	copy(g_output, charsmax(g_output), message);
 	g_outputOffset = 0;
+	g_outputTimingRequest = g_timingEnabled ? g_timingActiveRequest : 0;
 }
 flush_output()
 {
@@ -581,10 +696,116 @@ flush_output()
 		close_bridge();
 		return;
 	}
+	if (g_timingEnabled && g_outputTimingRequest)
+	{
+		if (g_outputOffset == 0)
+			timing_mark_for(g_outputTimingRequest, TimingQueueWriteFirst);
+		if (g_outputOffset + sent >= length)
+			timing_mark_for(g_outputTimingRequest, TimingQueueWriteFull);
+	}
 	g_outputOffset += sent;
 	if (g_outputOffset >= length)
 	{
 		g_output[0] = 0;
 		g_outputOffset = 0;
 	}
+}
+
+timing_mark(TimingEvent:event)
+{
+	timing_mark_at(event, get_gametime());
+}
+
+timing_mark_at(TimingEvent:event, Float:gameTime)
+{
+	if (!g_timingEnabled)
+		return;
+	if (g_timingCount >= TIMING_CAPACITY)
+	{
+		++g_timingOverflow;
+		return;
+	}
+	new index = g_timingCount++;
+	g_timingMeta[index] = (_:event & 0xff) | ((_:g_timingActiveKind & 0xf) << 8) | ((g_action & 0xf) << 12);
+	g_timingRequest[index] = g_timingActiveRequest;
+	g_timingFrame[index] = g_timingFrameSerial;
+	g_timingClockRaw[index] = tickcount();
+	g_timingGameTime[index] = gameTime;
+	g_timingYaw[index] = g_view[1];
+	g_timingPitch[index] = g_view[0];
+}
+
+timing_mark_for(request, TimingEvent:event)
+{
+	new previousRequest = g_timingActiveRequest;
+	g_timingActiveRequest = request;
+	timing_mark(event);
+	g_timingActiveRequest = previousRequest;
+}
+
+timing_request_name(TimingRequestKind:kind, output[], length)
+{
+	switch (TimingRequestKind:kind)
+	{
+		case TimingStatus: copy(output, length, "STATUS");
+		case TimingReset: copy(output, length, "RESET");
+		case TimingStep: copy(output, length, "STEP");
+		case TimingSample: copy(output, length, "SAMPLE");
+		case TimingDump: copy(output, length, "TIMINGDUMP");
+		default: copy(output, length, "NONE");
+	}
+}
+
+timing_event_name(TimingEvent:event, output[], length)
+{
+	switch (event)
+	{
+		case TimingFrameEnter: copy(output, length, "FRAME_ENTER");
+		case TimingInputPoll: copy(output, length, "INPUT_POLL");
+		case TimingInputRead: copy(output, length, "INPUT_READ");
+		case TimingParse: copy(output, length, "PARSE");
+		case TimingStepAccepted: copy(output, length, "STEP_ACCEPTED");
+		case TimingFirstIntegrate: copy(output, length, "FIRST_INTEGRATE");
+		case TimingCmdStart: copy(output, length, "CMDSTART");
+		case TimingPostThinkAck: copy(output, length, "POSTTHINK_ACK");
+		case TimingPostThinkApplied: copy(output, length, "POSTTHINK_APPLIED");
+		case TimingSampleParsed: copy(output, length, "SAMPLE_PARSED");
+		case TimingSnapshot: copy(output, length, "SNAPSHOT");
+		case TimingSerialized: copy(output, length, "SERIALIZED");
+		case TimingQueueWriteFirst: copy(output, length, "SOCKET_WRITE_FIRST");
+		case TimingQueueWriteFull: copy(output, length, "SOCKET_WRITE_FULL");
+		case TimingDumpBegin: copy(output, length, "DUMP_BEGIN");
+		case TimingDumpEnd: copy(output, length, "DUMP_END");
+		default: copy(output, length, "UNKNOWN");
+	}
+}
+
+timing_dump()
+{
+	if (!g_timingEnabled)
+		return;
+	timing_mark(TimingDumpBegin);
+	new file = fopen(g_timingPath, "a");
+	if (!file)
+	{
+		server_print("[aim_hall] Could not open timing dump: %s", g_timingPath);
+		return;
+	}
+	if (g_timingWritten == 0)
+		fprintf(file, "request_id,request_kind,event,server_frame,action,yaw,pitch,get_gametime_seconds,tickcount_raw^n");
+	new requestName[16], eventName[24];
+	for (new i = g_timingWritten; i < g_timingCount; ++i)
+	{
+		new meta = g_timingMeta[i];
+		timing_request_name(TimingRequestKind:((meta >> 8) & 0xf), requestName, charsmax(requestName));
+		timing_event_name(TimingEvent:(meta & 0xff), eventName, charsmax(eventName));
+		fprintf(file, "%d,%s,%s,%d,%d,%.3f,%.3f,%.6f,%d^n",
+			g_timingRequest[i], requestName, eventName,
+			g_timingFrame[i], (meta >> 12) & 0xf, g_timingYaw[i], g_timingPitch[i],
+			g_timingGameTime[i], g_timingClockRaw[i]);
+	}
+	fclose(file);
+	g_timingWritten = g_timingCount;
+	timing_mark(TimingDumpEnd);
+	server_print("[aim_hall] Timing dump wrote %d rows to %s (overflow=%d).", g_timingWritten, g_timingPath, g_timingOverflow);
 }

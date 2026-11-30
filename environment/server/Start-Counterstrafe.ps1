@@ -5,7 +5,10 @@ param(
     [switch]$Training,
     [switch]$AimTraining,
     [ValidateRange(1024, 65535)]
-    [int]$TrainingPort = 27032
+    [int]$TrainingPort = 27032,
+    [switch]$TimingProbe,
+    [ValidateRange(10, 1000)]
+    [int]$TimingServerTickrate
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,6 +20,12 @@ if ($AimTraining) {
     if (-not $PSBoundParameters.ContainsKey('TrainingPort')) { $TrainingPort = 27034 }
 } elseif ($Training -and -not $PSBoundParameters.ContainsKey('GamePort')) {
     $GamePort = 27031
+}
+if (($TimingProbe -or $PSBoundParameters.ContainsKey('TimingServerTickrate')) -and -not $AimTraining) {
+    throw 'Timing probe options require -AimTraining.'
+}
+if ($PSBoundParameters.ContainsKey('TimingServerTickrate') -and -not $TimingProbe) {
+    throw '-TimingServerTickrate requires -TimingProbe.'
 }
 $projectPath = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $serverPath = Join-Path $projectPath 'work/cs16/server'
@@ -57,6 +66,16 @@ $pluginSource = if ($AimTraining) {
 }
 $configPath = Join-Path $gamePath $amxxConfig
 $null = New-Item -ItemType Directory -Force -Path $instancePath, $configPath
+
+$timingProbeToken = $null
+$timingProbeOutputPath = $null
+if ($TimingProbe) {
+	$timingProbeToken = [DateTime]::UtcNow.ToString('yyyyMMddHHmmssfff', [Globalization.CultureInfo]::InvariantCulture)
+	$timingProbeOutputPath = Join-Path $amxxPath "logs/cs16_timing_$timingProbeToken.csv"
+	if (Test-Path -LiteralPath $timingProbeOutputPath) {
+		throw "Timing output already exists: $timingProbeOutputPath"
+	}
+}
 
 # AMXX's Windows compiler expects project-relative source and include paths.
 Push-Location -LiteralPath $projectPath
@@ -115,12 +134,19 @@ $serverArgs = @(
 )
 if ($AimTraining) {
     $serverArgs += @('+localinfo', 'aim_hall_port', "$TrainingPort")
+    if ($TimingProbe) {
+		$serverArgs += @('+localinfo', 'aim_hall_timing_probe', $timingProbeToken)
+    }
 } elseif ($Training) {
     $serverArgs += @('+localinfo', 'counterstrafe_train_port', "$TrainingPort")
 }
 $serverArgs += @(
     '+map', $map
 )
+if ($TimingProbe -and $PSBoundParameters.ContainsKey('TimingServerTickrate')) {
+    $mapIndex = [Array]::IndexOf($serverArgs, '+map')
+    $serverArgs = @($serverArgs[0..($mapIndex - 1)]) + @('+sys_ticrate', "$TimingServerTickrate") + @($serverArgs[$mapIndex..($serverArgs.Count - 1)])
+}
 $processOptions = @{
     FilePath = $serverExe
     WorkingDirectory = $serverPath
@@ -130,4 +156,8 @@ $processOptions = @{
     RedirectStandardOutput = Join-Path $instancePath 'stdout.txt'
     RedirectStandardError = Join-Path $instancePath 'stderr.txt'
 }
-Start-Process @processOptions
+$serverProcess = Start-Process @processOptions
+if ($TimingProbe) {
+	$serverProcess | Add-Member -NotePropertyName TimingProbeOutputPath -NotePropertyValue $timingProbeOutputPath
+}
+$serverProcess

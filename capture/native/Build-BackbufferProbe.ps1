@@ -30,7 +30,10 @@ $exe = Join-Path $output 'backbuffer-bench32.exe'
 $objects = (New-Item -ItemType Directory -Force -Path (Join-Path $output 'objects')).FullName
 $minHookSources = @('src/hook.c', 'src/buffer.c', 'src/trampoline.c', 'src/hde/hde32.c') |
     ForEach-Object { Join-Path $minHook $_ }
-$dllObjects = foreach ($source in @((Join-Path $PSScriptRoot 'backbuffer32.c')) + $minHookSources) {
+$dllObjects = foreach ($source in @(
+    (Join-Path $PSScriptRoot 'backbuffer32.c'),
+    (Join-Path $PSScriptRoot 'client_timing.c')
+) + $minHookSources) {
     $object = Join-Path $objects ([IO.Path]::GetFileNameWithoutExtension($source) + '.o')
     & $Compiler -std=c11 -O2 -c -I (Join-Path $minHook 'include') $source -o $object
     if ($LASTEXITCODE -ne 0) { throw "Could not compile $source" }
