@@ -2,6 +2,8 @@
 
 Дата: 01.12.2026. Ветка: `architecture-v2`. Реализация `7a4a24c`. M−1.4.4 реализован и проверен на локальной Windows; подготовлен к пользовательской приёмке M−1.4.5. M−1.4 остаётся открытым, default — legacy. M−1.5 не начат.
 
+После архитектурного ревью базы `7ea0d7c` выявлены пробелы Terminal/CONTROL и серверной композиции. Исправления, регрессии RED/GREEN и повторные Windows-проверки описаны отдельно: [результаты исправлений ревью](ENVIRONMENT-M14-REVIEW-FIXES.md). Числа ниже относятся к первичной реализации и не заменяют эти регрессии.
+
 ## Границы изменения
 
 Контракт и правила — D-009–D-011, [ENVIRONMENT-TELEMETRY.md](ENVIRONMENT-TELEMETRY.md). Новый путь выбирается только `Start-Counterstrafe.ps1 -AimTraining -ModularAimTraining` либо `Test-Capture.ps1 -ModularAimTraining`. Последний выставляет `CS16_TRAINING_PROTOCOL=2` только для своего запуска и восстанавливает окружение в `finally`.
