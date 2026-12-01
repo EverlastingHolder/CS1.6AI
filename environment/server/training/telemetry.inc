@@ -1,7 +1,10 @@
 // Owns a single canonical serialized snapshot. No game natives or scoring.
 new g_telSession[TRAINING_SESSION_LEN + 1];
 new g_telPayload[TRAINING_LINE_MAX + 1];
-new g_telSequence, g_telLastEpisode, g_telLastFrame;
+new g_telSequence, g_telLastEpisode, g_telLastFrame, g_telInvalidatedEpisode;
+new g_telLastElapsed, g_telLastLegs, g_telLastBody, g_telLastHead, g_telLastMiss, g_telLastLongest;
+new TrainingMode:g_telLastMode;
+new g_telLastScenario;
 new Float:g_telLastTime;
 new EpisodePhase:g_telLastPhase;
 new bool:g_telValid;
@@ -23,6 +26,15 @@ bool:telemetry_begin_session(const session[])
 	g_telSequence = 0;
 	g_telLastEpisode = 0;
 	g_telLastFrame = 0;
+	g_telInvalidatedEpisode = 0;
+	g_telLastElapsed = 0;
+	g_telLastLegs = 0;
+	g_telLastBody = 0;
+	g_telLastHead = 0;
+	g_telLastMiss = 0;
+	g_telLastLongest = 0;
+	g_telLastMode = TrainingNormal;
+	g_telLastScenario = 0;
 	g_telLastTime = 0.0;
 	g_telLastPhase = EpisodeUnavailable;
 	g_telValid = false;
@@ -32,6 +44,7 @@ bool:telemetry_begin_session(const session[])
 
 telemetry_invalidate()
 {
+	g_telInvalidatedEpisode = g_telLastEpisode;
 	g_telValid = false;
 	g_telPayload[0] = 0;
 }
@@ -41,10 +54,21 @@ bool:telemetry_publish(episode, frame, Float:gameTime, EpisodePhase:phase, Train
 	legs, body, head, miss, streak, longest)
 {
 	if (!g_telSession[0] || g_telSequence >= TRAINING_ID_MAX || episode <= 0
-		|| episode < g_telLastEpisode || frame <= 0 || frame < g_telLastFrame
+		|| episode < g_telLastEpisode || episode <= g_telInvalidatedEpisode || frame <= 0 || frame < g_telLastFrame
 		|| !(gameTime >= g_telLastTime && gameTime < 2000000.0))
 		return false;
-	if (episode == g_telLastEpisode && g_telLastPhase == EpisodeTerminal)
+	if (episode == g_telLastEpisode)
+	{
+		if (g_telLastPhase == EpisodeTerminal || mode != g_telLastMode || scenario != g_telLastScenario
+			|| elapsed < g_telLastElapsed || legs < g_telLastLegs || body < g_telLastBody
+			|| head < g_telLastHead || miss < g_telLastMiss || longest < g_telLastLongest)
+			return false;
+		if (g_telLastPhase == EpisodeRunning && phase == EpisodeReady)
+			return false;
+		if (g_telLastPhase == EpisodeReady && phase == EpisodeTerminal)
+			return false;
+	}
+	else if (phase != EpisodeReady)
 		return false;
 	if (scenario < 0 || scenario > 12 || elapsed < 0 || hitgroup < 0 || hitgroup > 10
 		|| !(yaw >= -100000.0 && yaw <= 100000.0 && pitch >= -100000.0 && pitch <= 100000.0))
@@ -103,6 +127,14 @@ bool:telemetry_publish(episode, frame, Float:gameTime, EpisodePhase:phase, Train
 	g_telLastFrame = frame;
 	g_telLastTime = gameTime;
 	g_telLastPhase = phase;
+	g_telLastElapsed = elapsed;
+	g_telLastLegs = legs;
+	g_telLastBody = body;
+	g_telLastHead = head;
+	g_telLastMiss = miss;
+	g_telLastLongest = longest;
+	g_telLastMode = mode;
+	g_telLastScenario = scenario;
 	g_telValid = true;
 	return true;
 }
