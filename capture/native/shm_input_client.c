@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <wchar.h>
 #include <string.h>
+#include "client_timing.h"
 #include "shm_input_client.h"
 #include "shm_input_protocol.h"
 #include "shm_sdk_bootstrap.h"
@@ -44,6 +45,9 @@ typedef struct ShmInputState {
     volatile LONG marker_seen;
     volatile LONG64 marker_apply_qpc;
     char marker_name[40];
+    char poll_name[40];
+    int64_t poll_queued_qpc;
+    BOOL queue_poll_disabled;
 } ShmInputState;
 
 static ShmInputState g_shm = {0};
@@ -176,6 +180,27 @@ static BOOL validate_header(Cs16ShmHeader *header, uint64_t session)
            header->client_pid == GetCurrentProcessId() && header->session == session;
 }
 
+static void poll_mailbox(int64_t now);
+
+static void use_callback_poll(enum ShmPollFallbackReason reason, int64_t now)
+{
+    g_shm.queue_poll_disabled = TRUE;
+    g_shm.poll_queued_qpc = 0;
+    ClientTimingRecordShmFallback(reason, now);
+}
+
+static void __cdecl poll_callback(void)
+{
+    if (!ShmInputEnabled() || g_shm.queue_poll_disabled || g_shm.poll_queued_qpc == 0) return;
+    int64_t now = qpc_now();
+    if (expired(now, g_shm.poll_queued_qpc)) {
+        use_callback_poll(SHM_POLL_QUEUE_TIMEOUT, now);
+        return;
+    }
+    g_shm.poll_queued_qpc = 0;
+    poll_mailbox(now);
+}
+
 BOOL ShmInputInitialize(void)
 {
     WCHAR env[32];
@@ -183,6 +208,7 @@ BOOL ShmInputInitialize(void)
     WCHAR mutex_name[96];
     WCHAR bootstrap_name[96];
     uint64_t session;
+    BOOL poll_registered;
     ShmSdkBootstrap *bootstrap;
     HMODULE engine;
     DWORD length = GetEnvironmentVariableW(L"CS16_CAPTURE_SHM_SESSION", env, ARRAYSIZE(env));
@@ -226,6 +252,8 @@ BOOL ShmInputInitialize(void)
     _snprintf(g_shm.marker_name, sizeof(g_shm.marker_name), "cs16_ack_%016llx",
               (unsigned long long)session);
     g_shm.marker_name[sizeof(g_shm.marker_name) - 1] = '\0';
+    _snprintf(g_shm.poll_name, sizeof(g_shm.poll_name), "cs16_poll_%016llx",
+              (unsigned long long)session);
     if (!try_lock()) goto fail;
     if (!validate_header(g_shm.header, session)) {
         ReleaseMutex(g_shm.mutex);
@@ -235,8 +263,11 @@ BOOL ShmInputInitialize(void)
         ReleaseMutex(g_shm.mutex);
         goto fail;
     }
+    poll_registered = g_shm.add_command(g_shm.poll_name, poll_callback) != 0;
     g_shm.header->status = g_shm.mutex_abandoned ? 2u : 1u;
     ReleaseMutex(g_shm.mutex);
+    if (!poll_registered)
+        use_callback_poll(SHM_POLL_REGISTRATION_FAILED, qpc_now());
     InterlockedExchange(&g_shm.enabled, 1);
     return TRUE;
 
@@ -252,11 +283,33 @@ BOOL ShmInputEnabled(void)
 
 void ShmInputPoll(void)
 {
-    int64_t now, published;
+    char command[48];
+    if (!ShmInputEnabled() || g_shm.failed) return;
+    int64_t now = qpc_now();
+    if (!g_shm.queue_poll_disabled) {
+        if (g_shm.poll_queued_qpc == 0) {
+            _snprintf(command, sizeof(command), "%s\n", g_shm.poll_name);
+            g_shm.poll_queued_qpc = now;
+            g_shm.client_cmd(command);
+            return;
+        }
+        /* A missing poll must not disable the existing release watchdog. */
+        if (g_shm.held_mask != 0 && expired(now, g_shm.last_publish_qpc))
+            use_callback_poll(SHM_POLL_LEASE_EXPIRED, now);
+        else if (expired(now, g_shm.poll_queued_qpc))
+            use_callback_poll(SHM_POLL_QUEUE_TIMEOUT, now);
+        else
+            return;
+    }
+    poll_mailbox(now);
+}
+
+static void poll_mailbox(int64_t now)
+{
+    int64_t published;
     uint64_t seq, generation;
     uint32_t desired, release_flags = 0;
     if (!ShmInputEnabled() || g_shm.failed) return;
-    now = qpc_now();
     if (!try_lock()) {
         /* Release even if a stalled writer is holding the mutex. If that
            happens the shared acknowledgement itself is unavailable. */

@@ -3,6 +3,12 @@
 
 #include <windows.h>
 
+enum ShmPollFallbackReason {
+    SHM_POLL_REGISTRATION_FAILED = 1,
+    SHM_POLL_QUEUE_TIMEOUT = 2,
+    SHM_POLL_LEASE_EXPIRED = 3,
+};
+
 BOOL ShmInputInitialize(void);
 BOOL ShmInputEnabled(void);
 void ShmInputPoll(void);

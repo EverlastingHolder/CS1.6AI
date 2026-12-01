@@ -19,6 +19,7 @@ enum ClientTimingEvent {
     CLIENT_EVENT_FRAME_PUBLISHED = 5,
     CLIENT_EVENT_CREATE_MOVE = 6,
     CLIENT_EVENT_DIRECT_MOVEMENT = 7,
+    CLIENT_EVENT_SHM_POLL_FALLBACK = 8,
 };
 
 enum ClientTimingHeaderFlags {
@@ -35,11 +36,13 @@ enum ClientTimingHeaderFlags {
  * and foreground process respectively; view_angles[2] stores frametime seconds
  * for that event. DIRECT_MOVEMENT stores forward/side/up movement in the three
  * floats; flags bits 0/1 carry valid-command and active, while bits 8..23 carry
- * the 16-bit buttons mask. Publish time is duplicated in qpc_start and qpc_end.
+ * the 16-bit buttons mask. SHM_POLL_FALLBACK stores ShmPollFallbackReason in
+ * flags. Instantaneous events duplicate their QPC in qpc_start and qpc_end.
  */
 void ClientTimingInitialize(void);
 void ClientTimingTryInstall(void);
 void ClientTimingRecordPublication(DWORD sequence, LONGLONG ready_qpc);
+void ClientTimingRecordShmFallback(DWORD reason, LONGLONG qpc);
 void ClientTimingFlush(void);
 BOOL ClientTimingEnabled(void);
 

@@ -464,6 +464,22 @@ void ClientTimingRecordPublication(DWORD sequence, LONGLONG ready_qpc)
     record_event(CLIENT_EVENT_FRAME_PUBLISHED, ready_qpc, ready_qpc, sequence, NULL);
 }
 
+void ClientTimingRecordShmFallback(DWORD reason, LONGLONG qpc)
+{
+    switch (reason) {
+    case SHM_POLL_REGISTRATION_FAILED:
+        OutputDebugStringA("CS16 SHM: switched to CL_CreateMove polling (command registration failed)\n");
+        break;
+    case SHM_POLL_QUEUE_TIMEOUT:
+        OutputDebugStringA("CS16 SHM: switched to CL_CreateMove polling (queued poll timed out)\n");
+        break;
+    case SHM_POLL_LEASE_EXPIRED:
+        OutputDebugStringA("CS16 SHM: switched to CL_CreateMove polling (input lease expired with poll pending)\n");
+        break;
+    }
+    record_event(CLIENT_EVENT_SHM_POLL_FALLBACK, qpc, qpc, reason, NULL);
+}
+
 BOOL ClientTimingEnabled(void)
 {
     return g_client_timing.header != NULL;

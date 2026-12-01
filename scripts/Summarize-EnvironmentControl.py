@@ -53,13 +53,17 @@ def client_trace(path, hz):
         data = stream.read(count * record_size)
     require(len(data) == count * record_size, "truncated client trace")
     by_thread = defaultdict(list)
-    moves, motion_inputs, publications = [], [], {}
+    moves, motion_inputs, publications, fallbacks = [], [], {}, []
+    fallback_reasons = {1: "registration_failed", 2: "queued_poll_timeout", 3: "input_lease_expired"}
     for offset in range(0, len(data), record_size):
         committed, event, thread, flags, begin, end, pitch, yaw, third = record.unpack_from(data, offset)
         require(committed and 0 < begin <= end, "invalid client row")
         if event == 5:
             require(flags not in publications, "reused publication key")
             publications[flags] = (thread, end)
+        if event == 8:
+            require(flags in fallback_reasons and begin == end, "invalid SHM fallback event")
+            fallbacks.append({"reason": fallback_reasons[flags], "qpc": end})
         if event in (1, 6) and flags & 1 and all(math.isfinite(a) for a in (pitch, yaw)):
             if event == 1:
                 by_thread[thread].append((end, pitch, yaw))
@@ -71,7 +75,8 @@ def client_trace(path, hz):
     require(moves and by_thread and publications, "missing client events")
     for events in by_thread.values():
         events.sort()
-    return pid, sorted(moves), by_thread, publications, sorted(motion_inputs)
+    require(len(fallbacks) <= 1, "repeated SHM fallback in one session")
+    return pid, sorted(moves), by_thread, publications, sorted(motion_inputs), fallbacks
 
 
 def server_trace(path, pairs, to_ms):
@@ -158,7 +163,7 @@ def summarize(directory, expected_mode):
     hz = header["qpc_hz"]
     require(hz > 0, "invalid QPC frequency")
     ms = lambda ticks: ticks * 1000 / hz
-    pid, commands, camera, events, _ = client_trace(directory / "timing-client.bin", hz)
+    pid, commands, camera, events, _, fallbacks = client_trace(directory / "timing-client.bin", hz)
     command_times = [event[0] for event in commands]
     camera_times = {thread: [row[0] for row in rows] for thread, rows in camera.items()}
     steps, reset_targets, server_period, epoch = server_trace(directory / "timing_server.csv", pairs, ms)
@@ -348,9 +353,14 @@ def summarize(directory, expected_mode):
     require((expected_mode == "client") == (emitted > 0), "server trace disagrees with requested control path")
     publications = last_captured["sequence"] - first_captured["sequence"] + 1
     swaps = last_captured["swap"] - first_captured["swap"] + 1
+    turn_visual_effect = [
+        value for key, group in metrics.items()
+        if key.split(".", 1)[1] in ("hold", "windup", "reverse", "alternate")
+        for value in group.get("visual_effect_ms", ())
+    ]
     return {
         "mode": expected_mode,
-        **({"shared_input": shared["summary"]} if shared else {}),
+        **({"shared_input": {**shared["summary"], "poll_fallbacks": fallbacks}} if shared else {}),
         "pid": pid, "trials": len(trials), "trials_rejected_at_reset": rejected,
         "reset_acks_off_target": reset_ack_diff,
         "observed_swap_fps": (last_publish["swap"] - first_publish["swap"]) * 1000
@@ -366,6 +376,7 @@ def summarize(directory, expected_mode):
         "active_usercmd": len(commands_in_window),
         "foreground_usercmd_full_session": sum(event[3] for event in commands),
         "active_usercmd_full_session": len(commands),
+        "turn_visual_effect_ms": stats(turn_visual_effect),
         "metrics": {key: summarize_group(group, counts[key])
                     for key, group in sorted(metrics.items())},
     }
@@ -430,7 +441,7 @@ def summarize_movement(directory, shared=False):
     hz = header["qpc_hz"]
     ms = lambda ticks: ticks * 1000 / hz
     shared = shared_trace(directory, hz) if shared else None
-    pid, angles, _, _, commands = client_trace(directory / "timing-client.bin", hz)
+    pid, angles, _, _, commands, fallbacks = client_trace(directory / "timing-client.bin", hz)
     require(commands, "movement logger did not record valid active usercmd")
     steps, _, period, epoch = server_trace(directory / "timing_server.csv", pairs, ms)
     require(epoch is not None, "server clock alignment unavailable")
@@ -500,7 +511,7 @@ def summarize_movement(directory, shared=False):
     before_f = phases["settle"][0][1]["candidates"][-1]
     after_f = phases["final_stop"][-1][1]["candidates"][-1]
     return {
-        **({"shared_input": shared["summary"]} if shared else {}),
+        **({"shared_input": {**shared["summary"], "poll_fallbacks": fallbacks}} if shared else {}),
         "pid": pid, "server_step_requests": len(steps), "game_period_ms": period,
         "observed_swap_fps": (after_f["swap"] - before_f["swap"]) * 1000 / ms(after_f["ready"] - before_f["ready"]),
         "foreground_usercmd": sum(row[3] for row in angles), "active_usercmd": len(angles),
