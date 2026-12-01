@@ -4,6 +4,7 @@ param(
     [ValidateRange(1,100000)][int]$Frames=100,
     [switch]$VerifyPixels, [string]$OutputDirectory, [string]$ProfileDirectory,
     [switch]$VerifyTelemetryPixels, [switch]$TimingMatrix,
+    [switch]$ModularAimTraining,
     [ValidateSet('server','client','direct','shm')][string]$ControlMatrix,
     [switch]$DirectMovement, [switch]$InputEndurance,
     [ValidateRange(1,8)][int]$ControlRepeats = 6,
@@ -105,7 +106,7 @@ try {
     $env:TEMP = (New-Item -ItemType Directory -Force -Path (Join-Path $root 'work/v2/tmp')).FullName
     $env:TMP = $env:TEMP
     $existingServer = Get-NetUDPEndpoint -LocalPort 27033 -ErrorAction SilentlyContinue
-    if ($usesTiming -and $existingServer) { throw 'The diagnostic matrix requires its own local server on UDP 27033.' }
+    if (($usesTiming -or $ModularAimTraining) -and $existingServer) { throw 'The diagnostic matrix or modular plugin requires its own local server on UDP 27033.' }
     if ($ControlMatrix -eq 'direct') {
         . (Join-Path $PSScriptRoot 'New-DirectControlMailbox.ps1')
         $directMailbox = New-DirectControlMailbox (Join-Path (Split-Path -Parent $game) 'cstrike') $profile
@@ -118,6 +119,7 @@ try {
     if ($DirectMovement) { $env:CS16_CAPTURE_DIRECT_MOVEMENT = '1' }
     if (-not $existingServer) {
         $serverOptions = @{ AimTraining = $true }
+        if ($ModularAimTraining) { $serverOptions.ModularAimTraining = $true }
         if ($usesTiming) {
             $serverOptions.TimingProbe = $true
             if ($PSBoundParameters.ContainsKey('TimingServerTickrate')) {
