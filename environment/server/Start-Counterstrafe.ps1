@@ -4,6 +4,7 @@ param(
     [int]$GamePort = 27029,
     [switch]$Training,
     [switch]$AimTraining,
+    [switch]$ModularAimTraining,
     [ValidateRange(1024, 65535)]
     [int]$TrainingPort = 27032,
     [switch]$TimingProbe,
@@ -19,6 +20,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($ModularAimTraining -and -not $AimTraining) { throw '-ModularAimTraining requires -AimTraining.' }
 if ($Training -and $AimTraining) {
     throw 'Select either movement or aim training.'
 }
@@ -76,7 +78,9 @@ $amxxConfig = "addons/amxmodx/configs_counterstrafe_$GamePort"
 # GoldSrc truncates +command arguments at a hyphen.
 $configName = "counterstrafe_$GamePort.cfg"
 $pluginName = "$instanceName.amxx"
-$pluginSource = if ($AimTraining) {
+$pluginSource = if ($ModularAimTraining) {
+    'training_environment.sma'
+} elseif ($AimTraining) {
     'aim_hall.sma'
 } elseif ($Training) {
     'counterstrafe_train.sma'
@@ -106,6 +110,11 @@ try {
         '-iwork/cs16/server/cstrike/addons/amxmodx/scripting/include'
         "-o$compiled"
     )
+    if ($ModularAimTraining) {
+        $compilerArgs += '-ienvironment/server'
+    }
+    # Do not mistake a stale output file for a successful compilation.
+    if (Test-Path -LiteralPath $compiled) { Remove-Item -LiteralPath $compiled -Force }
     & $compiler @compilerArgs | Out-Host
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $compiled -PathType Leaf)) {
         throw "Could not compile $pluginSource."
