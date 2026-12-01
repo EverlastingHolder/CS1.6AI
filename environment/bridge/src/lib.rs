@@ -21,6 +21,7 @@ pub struct AimBridge {
     token: Option<String>,
     last_snapshot: Option<Snapshot>,
     last_received_line: Option<String>,
+    terminal_latched: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -76,6 +77,7 @@ impl AimBridge {
             token: None,
             last_snapshot: None,
             last_received_line: None,
+            terminal_latched: false,
         };
         let greeting = if v2 { vec!["READY".to_owned(), "2".to_owned()] } else { vec!["READY".to_owned()] };
         ensure!(bridge.receive()? == greeting, "unexpected CS bridge greeting");
@@ -93,6 +95,12 @@ impl AimBridge {
     pub fn is_v2(&self) -> bool { self.v2 }
 
     pub fn receive(&mut self) -> Result<Vec<String>> {
+        let fields = self.receive_raw()?;
+        ensure!(!is_server_error(&fields), "CS bridge error: {fields:?}");
+        Ok(fields)
+    }
+
+    fn receive_raw(&mut self) -> Result<Vec<String>> {
         let result = if self.v2 {
             read_bounded_line(&mut self.reader).map_err(anyhow::Error::from)
         } else {
@@ -110,7 +118,6 @@ impl AimBridge {
         let fields = line.split_ascii_whitespace().map(str::to_owned).collect::<Vec<_>>();
         self.last_received_line = Some(line);
         ensure!(!fields.is_empty(), "CS bridge returned an empty reply");
-        if fields[0] == "ERROR" || fields[0] == "ERR" { bail!("CS bridge error: {fields:?}"); }
         Ok(fields)
     }
 
@@ -125,6 +132,20 @@ impl AimBridge {
             return Err(error).context("flushing CS bridge command");
         }
         self.receive()
+    }
+
+    fn request_raw(&mut self, command: &str) -> Result<Vec<String>> {
+        ensure!(!self.connection_closed, "CS bridge session is closed");
+        ensure!(command.is_ascii() && !command.contains(['\n', '\r']), "invalid CS bridge command");
+        if let Err(error) = writeln!(self.stream, "{command}") {
+            self.close_after_protocol_error();
+            return Err(error).context("sending CS bridge command");
+        }
+        if let Err(error) = self.stream.flush() {
+            self.close_after_protocol_error();
+            return Err(error).context("flushing CS bridge command");
+        }
+        self.receive_raw()
     }
 
     fn request(&mut self, command: &str) -> Result<Vec<String>> {
@@ -154,18 +175,20 @@ impl AimBridge {
             }
             _ if command.starts_with("STEP ") => {
                 let action = command.strip_prefix("STEP ").unwrap();
-                let action_number = action.parse::<u32>().context("invalid STEP action")?;
-                ensure!(action_number <= MAX_ID, "STEP action out of range");
-                let response = self.request(&format!("CONTROL {action}"))?;
-                if response.first().is_some_and(|field| field == "SNAP") { self.cache_snapshot(&response)?; }
-                else { ensure!(response == ["OK", "CONTROL"], "unexpected CONTROL reply: {response:?}"); self.sample()?; }
+                validate_control_action(action)?;
+                if self.terminal_latched || self.last_snapshot.as_ref().is_some_and(Snapshot::terminal) {
+                    return self.cached_state();
+                }
+                self.control(&format!("CONTROL {action}"))?;
                 self.stop_sent = false;
                 self.cached_state()
             }
             _ if command.starts_with("CONTROL ") => {
-                let response = self.request(command)?;
-                if response.first().is_some_and(|field| field == "SNAP") { self.cache_snapshot(&response)?; }
-                else { ensure!(response == ["OK", "CONTROL"], "unexpected CONTROL reply: {response:?}"); self.sample()?; }
+                validate_control_action(command.strip_prefix("CONTROL ").unwrap())?;
+                if self.terminal_latched || self.last_snapshot.as_ref().is_some_and(Snapshot::terminal) {
+                    return self.cached_state();
+                }
+                self.control(command)?;
                 self.stop_sent = false;
                 self.cached_state()
             }
@@ -188,7 +211,6 @@ impl AimBridge {
     }
 
     fn reset_state(&mut self, input: &str) -> Result<AimState> {
-        self.stop_sent = false;
         let mut words = input.split_ascii_whitespace();
         let first = words.next().context("empty v2 state command")?;
         let (mode, scenario, extras) = match first {
@@ -209,18 +231,49 @@ impl AimBridge {
         for extra in &extras { let angle = extra.parse::<f32>()?; ensure!(angle.is_finite() && (-30.0..=30.0).contains(&angle), "reset angle out of range"); }
         let command = if extras.is_empty() { format!("RESET {mode} {scenario}") } else { format!("RESET {mode} {scenario} {} {}", extras[0], extras[1]) };
         let reply = self.request(&command)?;
-        if reply.first().is_some_and(|field| field == "SNAP") { self.cache_snapshot(&reply)?; self.cached_state() }
+        if reply.first().is_some_and(|field| field == "SNAP") { self.cache_snapshot(&reply)?; }
         else {
             ensure!(reply.first().is_some_and(|x| x == "OK" || x == "STATUS"), "unexpected RESET reply: {reply:?}");
-            self.sample()
+            self.read_sample()?;
         }
+        ensure!(self.last_snapshot.as_ref().is_some_and(|snapshot| snapshot.phase == "READY"), "RESET did not enter READY");
+        self.terminal_latched = false;
+        self.stop_sent = false;
+        self.cached_state()
+    }
+
+    fn control(&mut self, command: &str) -> Result<()> {
+        let episode = self.last_snapshot.as_ref().filter(|snapshot| snapshot.phase == "RUNNING").map(|snapshot| snapshot.episode);
+        let response = self.request_raw(command)?;
+        if is_terminal_control_rejection(&response, episode) {
+            self.terminal_latched = true;
+            let expected_episode = episode.context("CONTROL terminal rejection without a cached RUNNING episode")?;
+            let state = self.sample()?;
+            let snapshot = self.last_snapshot.as_ref().context("CONTROL terminal rejection without a confirmed snapshot")?;
+            ensure!(snapshot.episode == expected_episode && snapshot.phase == "TERMINAL",
+                "CONTROL terminal rejection was not confirmed by a same-episode TERMINAL SNAP");
+            ensure!(state.ms >= ATTEMPT_MS, "confirmed TERMINAL SNAP is before terminal threshold");
+            return Ok(());
+        }
+        ensure!(!is_server_error(&response), "CS bridge error: {response:?}");
+        if response.first().is_some_and(|field| field == "SNAP") {
+            self.cache_snapshot(&response)?;
+        } else {
+            ensure!(response == ["OK", "CONTROL"], "unexpected CONTROL reply: {response:?}");
+            self.sample()?;
+        }
+        Ok(())
     }
 
     fn sample(&mut self) -> Result<AimState> {
+        self.read_sample()?;
+        self.cached_state()
+    }
+
+    fn read_sample(&mut self) -> Result<()> {
         let fields = self.request("SAMPLE")?;
         ensure!(fields.first().is_some_and(|field| field == "SNAP"), "unexpected SAMPLE reply: {fields:?}");
-        self.cache_snapshot(&fields)?;
-        self.cached_state()
+        self.cache_snapshot(&fields)
     }
 
     fn cache_snapshot(&mut self, fields: &[String]) -> Result<()> {
@@ -231,17 +284,21 @@ impl AimBridge {
             Ok(snapshot) => snapshot,
             Err(error) => { self.close_after_protocol_error(); return Err(error); }
         };
+        if parsed.terminal() { self.terminal_latched = true; }
         self.last_snapshot = Some(parsed);
         Ok(())
     }
 
     pub fn snapshot_json(&self) -> Option<Value> {
         if !self.v2 { return None; }
+        self.cached_state().ok()?;
         self.last_snapshot.as_ref().map(|snapshot| snapshot.json.clone())
     }
 
     fn cached_state(&self) -> Result<AimState> {
-        self.last_snapshot.as_ref().map(|snapshot| snapshot.state).context("no v2 snapshot is available yet")
+        let snapshot = self.last_snapshot.as_ref().context("no v2 snapshot is available yet")?;
+        ensure!(!self.terminal_latched || snapshot.terminal(), "known Terminal has no confirmed final snapshot");
+        Ok(snapshot.state)
     }
 
     pub fn is_terminal(&self, state: &AimState) -> bool {
@@ -277,12 +334,17 @@ impl AimBridge {
         Ok((phase, ready))
     }
 
-    pub fn start_if_ready(&mut self) -> Result<()> {
-        if !self.v2 { return Ok(()); }
+    pub fn start_if_ready(&mut self) -> Result<bool> {
+        if !self.v2 { return Ok(true); }
         self.stop_sent = false;
+        if self.terminal_latched || self.last_snapshot.as_ref().is_some_and(Snapshot::terminal) {
+            self.terminal_latched = true;
+            return Ok(false);
+        }
         let phase = if let Some(snapshot) = self.last_snapshot.as_ref() { snapshot.phase.clone() } else { self.status()?.0 };
         match phase.as_str() {
-            "RUNNING" | "TERMINAL" => return Ok(()),
+            "RUNNING" => return Ok(true),
+            "TERMINAL" => { self.terminal_latched = true; return Ok(false); }
             "READY" => (),
             other => bail!("cannot START v2 episode in phase {other}"),
         }
@@ -291,7 +353,7 @@ impl AimBridge {
         if response.first().is_some_and(|field| field == "SNAP") { self.cache_snapshot(&response)?; }
         else { self.sample()?; }
         ensure!(self.last_snapshot.as_ref().is_some_and(|snapshot| snapshot.phase == "RUNNING"), "START did not enter RUNNING");
-        Ok(())
+        Ok(true)
     }
 
     pub fn diagnostic_dump(&mut self) -> Result<()> {
@@ -332,6 +394,22 @@ fn parse_status(fields: &[String]) -> Result<(String, bool, u32)> {
     let episode = fields[3].parse::<u32>()?;
     ensure!(episode <= MAX_ID && !fields[4].is_empty(), "invalid STATUS episode/reason: {fields:?}");
     Ok((phase.to_owned(), fields[2] == "1", episode))
+}
+
+fn is_server_error(fields: &[String]) -> bool {
+    fields.first().is_some_and(|field| matches!(field.as_str(), "ERR" | "ERROR"))
+}
+
+fn validate_control_action(text: &str) -> Result<()> {
+    ensure!(!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()), "invalid CONTROL action");
+    ensure!(text.parse::<u32>()? <= 8, "CONTROL action out of range");
+    Ok(())
+}
+
+fn is_terminal_control_rejection(fields: &[String], running_episode: Option<u32>) -> bool {
+    let Some(episode) = running_episode else { return false; };
+    fields.len() == 4 && fields[0] == "ERR" && fields[1] == "CONTROL"
+        && fields[2] == "TERMINAL" && fields[3] == episode.to_string()
 }
 
 fn parse_snapshot(line: &str, token: &str, previous: Option<&Snapshot>) -> Result<Snapshot> {
@@ -681,6 +759,212 @@ mod tests {
         assert_eq!(bridge.state("RESET 0").unwrap().ms, 0);
         assert_eq!(bridge.snapshot_json().unwrap()["episode_id"], 2);
         assert_eq!(bridge.state("CONTROL 2").unwrap().ms, 10);
+        drop(bridge);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn terminal_gates_start_step_and_control_until_a_successful_reset() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.write_all(b"READY 2\n").unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut hello = String::new();
+            reader.read_line(&mut hello).unwrap();
+            let token = hello.trim().strip_prefix("HELLO ").unwrap();
+            writeln!(stream, "HELLO_OK {token}").unwrap();
+            let ready = format!("SNAP {token} 1 1 1 1.0 READY HEAD 0 3200 0 0 0 0 0 0 0 0 0 0");
+            let running = format!("SNAP {token} 1 2 2 1.1 RUNNING HEAD 0 3200 0 0 0 0 0 0 0 0 0 0");
+            let terminal = format!("SNAP {token} 1 3 3 1.2 TERMINAL HEAD 0 3200 3200 0 0 0 0 0 0 0 0 0");
+            for (expected, response) in [
+                ("RESET HEAD 0", "OK RESET".to_owned()),
+                ("SAMPLE", ready),
+                ("START", running),
+                ("CONTROL 0", "OK CONTROL".to_owned()),
+                ("SAMPLE", terminal),
+                ("RESET NORMAL 1", "ERR SCENARIO READY 1".to_owned()),
+                ("RESET NORMAL 0", "OK RESET".to_owned()),
+                ("SAMPLE", format!("SNAP {token} 2 4 4 1.3 READY NORMAL 0 3200 0 0 0 0 0 0 0 0 0 0")),
+                ("STOP", "OK STOP".to_owned()),
+                ("QUIT", "OK QUIT".to_owned()),
+            ] {
+                let mut command = String::new();
+                reader.read_line(&mut command).unwrap();
+                assert_eq!(command.trim_end(), expected);
+                writeln!(stream, "{response}").unwrap();
+            }
+        });
+        let mut bridge = AimBridge::from_connected_stream(TcpStream::connect(addr).unwrap(), true).unwrap();
+        bridge.state("RESET HEAD 0").unwrap();
+        let running = bridge.state("START").unwrap();
+        assert!(!bridge.is_terminal(&running));
+        let terminal = bridge.state("CONTROL 0").unwrap();
+        assert!(bridge.is_terminal(&terminal));
+        assert_eq!(bridge.state("STEP 0").unwrap().ms, terminal.ms);
+        assert_eq!(bridge.state("CONTROL 1").unwrap().ms, terminal.ms);
+        assert!(bridge.state("STEP abc").is_err());
+        for command in ["CONTROL abc", "CONTROL 1 extra", "CONTROL 999", "CONTROL +1", "STEP 999"] {
+            assert!(bridge.state(command).is_err(), "invalid control after Terminal succeeded: {command}");
+        }
+        assert!(!bridge.start_if_ready().unwrap());
+        assert_eq!(bridge.state("START").unwrap().ms, terminal.ms);
+        assert!(bridge.state("RESET 1").is_err());
+        assert_eq!(bridge.state("CONTROL 0").unwrap().ms, terminal.ms);
+        assert_eq!(bridge.state("RESET 0").unwrap().ms, 0);
+        drop(bridge);
+        server.join().unwrap();
+    }
+
+    fn exercise_control_terminal_race(alias: &str, rejection: &str, sample: Option<&str>, recover: bool) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let rejection = rejection.to_owned();
+        let sample = sample.map(str::to_owned);
+        let terminal_rejection_with_sample = rejection == "ERR CONTROL TERMINAL 1" && sample.is_some();
+        let invalid_snapshot_closes = sample.as_deref().is_some_and(|line| {
+            line == "MALFORMED" || line.contains(&format!("SNAP {TOKEN} 2 "))
+        });
+        let alias = alias.to_owned();
+        let expected_alias = if alias.starts_with("STEP ") {
+            alias.replacen("STEP ", "CONTROL ", 1)
+        } else { alias.clone() };
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.write_all(b"READY 2\n").unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut hello = String::new();
+            reader.read_line(&mut hello).unwrap();
+            let token = hello.trim().strip_prefix("HELLO ").unwrap();
+            writeln!(stream, "HELLO_OK {token}").unwrap();
+            let ready = format!("SNAP {token} 1 1 1 1.0 READY HEAD 0 3200 0 0 0 0 0 0 0 0 0 0");
+            let running = format!("SNAP {token} 1 2 2 1.1 RUNNING HEAD 0 3200 0 0 0 0 0 0 0 0 0 0");
+            for (expected, response) in [
+                ("RESET HEAD 0", "OK RESET".to_owned()),
+                ("SAMPLE", ready),
+                ("START", running),
+            ] {
+                let mut command = String::new();
+                reader.read_line(&mut command).unwrap();
+                assert_eq!(command.trim_end(), expected);
+                writeln!(stream, "{response}").unwrap();
+            }
+            let mut command = String::new();
+            reader.read_line(&mut command).unwrap();
+            assert_eq!(command.trim_end(), expected_alias);
+            writeln!(stream, "{rejection}").unwrap();
+            if let Some(ref sample) = sample {
+                let mut command = String::new();
+                reader.read_line(&mut command).unwrap();
+                assert_eq!(command, "SAMPLE\n");
+                writeln!(stream, "{}", sample.replace(TOKEN, token)).unwrap();
+            }
+            if recover {
+                let mut command = String::new();
+                reader.read_line(&mut command).unwrap();
+                assert_eq!(command, "RESET NORMAL 0\n");
+                writeln!(stream, "OK RESET").unwrap();
+                let mut command = String::new();
+                reader.read_line(&mut command).unwrap();
+                assert_eq!(command, "SAMPLE\n");
+                writeln!(stream, "SNAP {token} 2 4 4 1.3 READY NORMAL 0 3200 0 0 0 0 0 0 0 0 0 0").unwrap();
+            }
+            if !invalid_snapshot_closes {
+                let mut command = String::new();
+                reader.read_line(&mut command).unwrap();
+                assert_eq!(command, "STOP\n", "rejection={rejection:?} sample={sample:?}");
+                writeln!(stream, "OK STOP").unwrap();
+                let mut command = String::new();
+                reader.read_line(&mut command).unwrap();
+                assert_eq!(command, "QUIT\n");
+                writeln!(stream, "OK QUIT").unwrap();
+            }
+        });
+        let mut bridge = AimBridge::from_connected_stream(TcpStream::connect(addr).unwrap(), true).unwrap();
+        bridge.state("RESET HEAD 0").unwrap();
+        bridge.state("START").unwrap();
+        let result = bridge.state(&alias);
+        if recover {
+            assert!(result.is_ok(), "valid terminal race should return its final snapshot: {result:?}");
+            assert!(bridge.is_terminal(&result.unwrap()));
+            assert_eq!(bridge.state("CONTROL 3").unwrap().ms, 3200);
+            assert!(!bridge.start_if_ready().unwrap());
+            assert_eq!(bridge.state("RESET 0").unwrap().ms, 0);
+        } else {
+            assert!(result.is_err(), "non-terminal rejection/sample must remain an error");
+            if terminal_rejection_with_sample {
+                assert!(!bridge.start_if_ready().unwrap(), "known terminal rejection must stay latched after an unconfirmed SAMPLE");
+                for command in ["STEP 0", "CONTROL 0", "START"] {
+                    assert!(bridge.state(command).is_err(), "unconfirmed Terminal exposed stale success: {command}");
+                }
+                assert!(bridge.snapshot_json().is_none(), "unconfirmed Terminal exposed stale snapshot metadata");
+            }
+        }
+        drop(bridge);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn exact_terminal_control_race_recovers_for_step_and_control_aliases() {
+        let token = TOKEN;
+        let terminal = format!("SNAP {token} 1 3 3 1.2 TERMINAL HEAD 0 3200 3200 0 0 0 0 0 0 0 0 0");
+        exercise_control_terminal_race("STEP 0", "ERR CONTROL TERMINAL 1", Some(&terminal), true);
+        exercise_control_terminal_race("CONTROL 0", "ERR CONTROL TERMINAL 1", Some(&terminal), true);
+    }
+
+    #[test]
+    fn control_race_does_not_mask_other_errors_or_unconfirmed_terminal_samples() {
+        let running = format!("SNAP {TOKEN} 1 3 3 1.2 RUNNING HEAD 0 3200 20 0 0 0 0 0 0 0 0 0");
+        let other_episode = format!("SNAP {TOKEN} 2 3 3 1.2 TERMINAL HEAD 0 3200 3200 0 0 0 0 0 0 0 0 0");
+        for error in [
+            "ERR ACTION TERMINAL 1",
+            "ERR CONTROL READY 1",
+            "ERR CONTROL TERMINAL 2",
+            "ERR CONTROL TERMINAL 1 extra",
+            "ERR CONTROL TERMINAL 01",
+        ] {
+            exercise_control_terminal_race("CONTROL 0", error, None, false);
+        }
+        for sample in [&running, &other_episode, "MALFORMED"] {
+            exercise_control_terminal_race("STEP 0", "ERR CONTROL TERMINAL 1", Some(sample), false);
+        }
+    }
+
+    #[test]
+    fn terminal_status_without_cached_snapshot_stays_latched_until_reset_recovers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.write_all(b"READY 2\n").unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut hello = String::new();
+            reader.read_line(&mut hello).unwrap();
+            let token = hello.trim().strip_prefix("HELLO ").unwrap();
+            writeln!(stream, "HELLO_OK {token}").unwrap();
+            for (expected, response) in [
+                ("STATUS", "STATUS TERMINAL 0 1 END".to_owned()),
+                ("RESET NORMAL 1", "ERR SCENARIO TERMINAL 1".to_owned()),
+                ("RESET NORMAL 0", "OK RESET".to_owned()),
+                ("SAMPLE", format!("SNAP {token} 2 2 2 1.1 READY NORMAL 0 3200 0 0 0 0 0 0 0 0 0 0")),
+                ("START", format!("SNAP {token} 2 3 3 1.2 RUNNING NORMAL 0 3200 1 0 0 0 0 0 0 0 0 0")),
+                ("STOP", "OK STOP".to_owned()),
+                ("QUIT", "OK QUIT".to_owned()),
+            ] {
+                let mut command = String::new();
+                reader.read_line(&mut command).unwrap();
+                assert_eq!(command.trim_end(), expected);
+                writeln!(stream, "{response}").unwrap();
+            }
+        });
+        let mut bridge = AimBridge::from_connected_stream(TcpStream::connect(addr).unwrap(), true).unwrap();
+        assert!(!bridge.start_if_ready().unwrap());
+        assert!(bridge.state("CONTROL 1").is_err());
+        assert!(bridge.state("RESET 1").is_err());
+        assert!(!bridge.start_if_ready().unwrap());
+        assert_eq!(bridge.state("RESET 0").unwrap().ms, 0);
+        assert!(bridge.start_if_ready().unwrap());
         drop(bridge);
         server.join().unwrap();
     }

@@ -70,8 +70,45 @@ pub(super) fn run(trace: &mut Trace, reader: &mut BufReader<TcpStream>) -> Resul
     for _ in 0..8 {
         ensure!(trace.request(reader, "STATE SAMPLE")? == terminal, "terminal payload changed");
     }
+    // A known Terminal must remain usable without briefly reactivating input.
+    // The SHM verifier inspects publications through the successful RESET reply.
+    trace.phase = "training-terminal-blocked";
+    let mut blocked_commands = vec!["STEP 2", "STEP 3", "STATE STEP 0", "STATE CONTROL 1", "STATE START"];
+    if std::env::var_os("CS16_CAPTURE_DIRECT_MOVEMENT").is_some() {
+        blocked_commands.push("INPUT 32");
+    }
+    for command in blocked_commands {
+        let reply = trace.request(reader, command)?;
+        ensure!(reply["snapshot"] == terminal["snapshot"] && reply["state"] == terminal["state"]
+            && reply["frame_bytes"] == 0 && reply.get("hip_sequence").is_none(),
+            "command after Terminal did not preserve the final result: {command}: {reply}");
+        assertions += 1;
+    }
+    trace.phase = "training-reset-recovery";
     let after = trace.request(reader, "STATE HEADRESET 0")?;
     ensure!(snapshot(&after)?["phase"] == "READY", "reset after terminal failed");
+    let resumed = trace.request(reader, "STEP 1")?;
+    ensure!(snapshot(&resumed)?["phase"] == "RUNNING" && resumed["hip_sequence"].is_u64(),
+        "successful reset did not restore STEP: {resumed}");
+    trace.request(reader, "STATE STOP")?;
+    assertions += 1;
+
+    // Let the server finish while Rust still caches Running. The next CONTROL
+    // is rejected normally by the server; the bridge must fetch the final SNAP.
+    trace.phase = "training-control-terminal-race";
+    trace.request(reader, "STATE HEADRESETX 2")?;
+    let started = trace.request(reader, "STATE START")?;
+    ensure!(snapshot(&started)?["phase"] == "RUNNING", "race fixture did not start");
+    std::thread::sleep(Duration::from_millis(3650));
+    let raced = trace.request(reader, "STATE CONTROL 1")?;
+    ensure!(snapshot(&raced)?["phase"] == "TERMINAL"
+        && snapshot(&raced)?["episode_id"] == snapshot(&started)?["episode_id"],
+        "CONTROL/Terminal race did not return this episode's final snapshot: {raced}");
+    ensure!(trace.request(reader, "STATE STEP 0")? == raced, "race recovery did not keep receiver usable");
+    ensure!(trace.request(reader, "STATE SAMPLE")? == raced, "race recovery changed final payload");
+    let reset_after_race = trace.request(reader, "STATE HEADRESET 0")?;
+    ensure!(snapshot(&reset_after_race)?["phase"] == "READY", "reset after race failed");
+    assertions += 4;
     assertions += 13;
     trace.rows.push(json!({"phase":"training-contract-result","passed":true,"assertions":assertions,
         "terminal": terminal, "terminal_held_shm": shared_input, "scenarios_per_mode":13,"modes":3}));

@@ -105,6 +105,7 @@ public plugin_init()
 
 	probe_require(!telemetry_begin_session("invalid"), "invalid session");
 	probe_require(telemetry_begin_session("0123456789abcdef0123456789abcdef"), "session");
+	probe_require(telemetry_can_publish(), "telemetry reports publish capacity");
 	new first[TRAINING_LINE_MAX + 1], second[TRAINING_LINE_MAX + 1];
 	probe_require(!telemetry_read_latest(first, charsmax(first)), "no initial snapshot");
 	probe_require(telemetry_publish(1, 98, 9.0, EpisodeReady, TrainingHead, 1, 0,
@@ -161,10 +162,12 @@ public plugin_init()
 	probe_require(episode_id() == 0 && episode_begin_reset() && episode_id() == 1, "new session resets episode ids");
 	probe_require(episode_confirm_reset(), "boundary test ready");
 	probe_require(telemetry_begin_session("fedcba9876543210fedcba9876543210"), "fresh session after exhaustion");
+	probe_require(telemetry_can_publish(), "new session restores publish capacity");
 	probe_require(telemetry_publish(1, 1, 1.0, EpisodeReady, TrainingNormal, 0, 0,
 		0.0, 0.0, 0, 0, 0, 0, 0, 0, 0), "first boundary snapshot");
 	telemetry_read_latest(first, charsmax(first));
 	g_telSequence = TRAINING_ID_MAX;
+	probe_require(!telemetry_can_publish(), "telemetry capacity reports id exhaustion");
 	probe_require(!telemetry_publish(1, 2, 1.1, EpisodeReady, TrainingNormal, 0, 0,
 		0.0, 0.0, 0, 0, 0, 0, 0, 0, 0), "snapshot exhaustion never rolls over");
 	probe_require(telemetry_read_latest(second, charsmax(second)) && equal(first, second), "exhaustion preserves last payload");

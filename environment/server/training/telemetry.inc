@@ -146,3 +146,8 @@ bool:telemetry_read_latest(output[], maxlen)
 	copy(output, maxlen, g_telPayload);
 	return true;
 }
+
+bool:telemetry_can_publish()
+{
+	return g_telSession[0] != 0 && g_telSequence < TRAINING_ID_MAX;
+}

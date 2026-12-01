@@ -45,12 +45,20 @@ bool:episode_start(Float:now)
 	return true;
 }
 
-bool:episode_advance(Float:now)
+bool:episode_preview_advance(Float:now, &elapsed)
 {
 	if (g_epPhase != EpisodeRunning || !(now >= g_epLastTime && now < 2000000.0))
 		return false;
-	new elapsed = floatround((now - g_epStartTime) * 1000.0, floatround_floor);
+	elapsed = floatround((now - g_epStartTime) * 1000.0, floatround_floor);
 	if (elapsed < g_epElapsedMs)
+		return false;
+	return true;
+}
+
+bool:episode_advance(Float:now)
+{
+	new elapsed;
+	if (!episode_preview_advance(now, elapsed))
 		return false;
 	g_epElapsedMs = elapsed;
 	g_epLastTime = now;

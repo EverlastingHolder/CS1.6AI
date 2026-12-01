@@ -257,7 +257,7 @@ transport_defer(V2Command:command, Float:deadline)
 
 transport_status()
 {
-	new phase[20], response[96], ready = (g_v2Prepared && engine_entities_ready()) ? 1 : 0;
+	new phase[20], response[96], ready = (engine_is_prepared() && engine_entities_ready()) ? 1 : 0;
 	transport_phase_name(phase, charsmax(phase));
 	formatex(response, charsmax(response), "STATUS %s %d %d %s^n", phase, ready,
 		episode_id(), g_v2Reason[0] ? g_v2Reason : "NONE");

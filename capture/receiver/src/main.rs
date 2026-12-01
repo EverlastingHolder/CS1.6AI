@@ -105,6 +105,16 @@ mod command_validation_tests {
         assert!(!super::state_step_needs_start("SAMPLE", false).unwrap());
         assert!(super::state_step_needs_start("STEP 4", false).unwrap());
     }
+
+    #[test]
+    fn known_terminal_suppresses_nonzero_local_input_publication() {
+        assert_eq!(super::local_mask_to_publish(0x3ff, false), None);
+        assert_eq!(super::local_mask_to_publish(0x3ff, true), Some(0x3ff));
+    }
+}
+
+fn local_mask_to_publish(mask: u16, start_allowed: bool) -> Option<u16> {
+    start_allowed.then_some(mask)
 }
 
 fn state_step_needs_start(command: &str, direct: bool) -> Result<bool> {
@@ -357,7 +367,7 @@ fn run() -> Result<()> {
             }
             trace.action[0] = stamp(profiling);
             if bridge.is_v2() && state_step_needs_start(server_command, direct.is_some())? {
-                bridge.start_if_ready()?;
+                let _ = bridge.start_if_ready()?;
             }
             let state = bridge.state(server_command)?;
             trace.action[1] = stamp(profiling);
@@ -374,20 +384,28 @@ fn run() -> Result<()> {
             ensure!(movement_probe, "input mask requires the movement probe");
             let bits = text.parse::<u16>()?;
             ensure!(bits <= 0x3ff, "input mask exceeds the supported ten bits");
-            bridge.start_if_ready()?;
+            let can_publish = bridge.start_if_ready()?;
             let mailbox = direct.as_mut().context("input mask requires direct control")?;
-            let begin = qpc_now()?;
-            if mailbox.publish(bits)? { trace.local_input = [begin, qpc_now()?]; }
+            if let Some(mask) = local_mask_to_publish(bits, can_publish) {
+                let begin = qpc_now()?;
+                if mailbox.publish(mask)? { trace.local_input = [begin, qpc_now()?]; }
+            } else {
+                mailbox.stop()?;
+            }
             true
         } else if let Some(text) = command.strip_prefix("STEP ") {
             let action: usize = text.parse()?;
             ensure!(action <= 4, "unsupported aim-hall action");
-            bridge.start_if_ready()?;
+            let can_publish = bridge.start_if_ready()?;
             if let Some(mailbox) = &mut direct {
                 let bits = if action == 0 { 0 } else { 1 << (action - 1) };
-                let begin = qpc_now()?;
-                if mailbox.publish(bits)? { trace.local_input = [begin, qpc_now()?]; }
-            } else if last_action != Some(action) {
+                if let Some(mask) = local_mask_to_publish(bits, can_publish) {
+                    let begin = qpc_now()?;
+                    if mailbox.publish(mask)? { trace.local_input = [begin, qpc_now()?]; }
+                } else {
+                    mailbox.stop()?;
+                }
+            } else if can_publish && last_action != Some(action) {
                 trace.action[0] = stamp(profiling);
                 bridge.state(&format!("STEP {action}"))?;
                 trace.action[1] = stamp(profiling);

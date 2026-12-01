@@ -1,4 +1,7 @@
 new bool:g_v2TimeDomainBlocked;
+new g_v2Frame;
+new Float:g_v2LastPostThink, Float:g_v2LastIntegrate;
+new g_v2Reason[24];
 
 public plugin_init()
 {
@@ -31,7 +34,7 @@ bool:v2_dispatch_reset(TrainingMode:mode, scenario, bool:custom, Float:yaw, Floa
 		transport_close_retry(now);
 		return false;
 	}
-	if (!g_v2Prepared || !engine_entities_ready() || scenario < 0 || scenario > 12
+	if (!engine_is_prepared() || !engine_entities_ready() || scenario < 0 || scenario > 12
 		|| !episode_begin_reset()) return false;
 	telemetry_invalidate();
 	if (!engine_reset(mode, scenario, custom, yaw, pitch, now))
@@ -48,7 +51,7 @@ bool:v2_dispatch_reset(TrainingMode:mode, scenario, bool:custom, Float:yaw, Floa
 bool:v2_dispatch_start(Float:now)
 {
 	if (episode_phase() != EpisodeReady) return false;
-	g_v2Pending = V2PendingStart;
+	engine_request_start();
 	diagnostics_v2_mark(V2TimingStartAccepted, now);
 	transport_defer(V2CommandStart, now + engine_watchdog_timeout() + 1.0);
 	return true;
@@ -65,10 +68,7 @@ bool:v2_dispatch_control(action, Float:now)
 
 v2_dispatch_stop()
 {
-	g_v2Action = 0;
-	g_v2Pending = V2PendingNone;
-	g_v2CmdSeen = false;
-	engine_release_buttons();
+	engine_stop();
 }
 
 v2_dispatch_quit()
@@ -79,18 +79,12 @@ v2_dispatch_quit()
 v2_on_session_started(Float:now)
 {
 	episode_begin_session();
+	engine_session_started();
 	g_v2Frame = 0;
-	g_v2CommandSerial = 0;
-	g_v2BarrierSerial = 0;
-	g_v2Pending = V2PendingNone;
-	g_v2CmdSeen = false;
 	g_v2LastPostThink = 0.0;
 	g_v2LastIntegrate = now;
-	g_v2Mode = TrainingNormal;
-	g_v2Scenario = 0;
 	g_v2Reason[0] = 0;
 	exercise_clear(0);
-	v2_dispatch_stop();
 }
 
 public v2_on_postthink(id)
@@ -98,83 +92,97 @@ public v2_on_postthink(id)
 	if (!engine_postthink_prepare(id)) return HAM_IGNORED;
 	new Float:now = get_gametime();
 	diagnostics_v2_mark(V2TimingPostThinkApplied, now);
-	new hitgroup = engine_trace_target();
-	if (episode_phase() == EpisodeResetting)
+	new TrainingMode:mode, scenario, hitgroup;
+	new Float:yaw, Float:pitch;
+	engine_read_sample(mode, scenario, yaw, pitch, hitgroup);
+	if (episode_phase() == EpisodeResetting && engine_reset_pending())
 	{
-		if (get_user_userid(g_v2Client) != g_v2ResetUserid[0]
-			|| get_user_userid(g_v2Target) != g_v2ResetUserid[1])
+		if (!engine_reset_identity_valid())
 		{
 			v2_abort("IDENTITY");
 			return HAM_IGNORED;
 		}
-		if (g_v2CmdSeen && g_v2CommandSerial > g_v2ResetCmdSerial)
+		new Float:yawResidual, Float:pitchResidual, Float:clientResidual, Float:targetResidual;
+		if (engine_confirm_reset_barrier(yawResidual, pitchResidual, clientResidual, targetResidual))
 		{
-			new Float:yawResidual, Float:pitchResidual, Float:clientResidual, Float:targetResidual;
-			if (engine_verify_reset(yawResidual, pitchResidual, clientResidual, targetResidual))
+			server_print("[training_v2] RESET residual yaw=%.4f pitch=%.4f client_pos=%.4f target_pos=%.4f",
+				yawResidual, pitchResidual, clientResidual, targetResidual);
+			diagnostics_v2_mark(V2TimingPostThinkAck, now);
+			if (!episode_confirm_reset())
 			{
-				server_print("[training_v2] RESET residual yaw=%.4f pitch=%.4f client_pos=%.4f target_pos=%.4f",
-					yawResidual, pitchResidual, clientResidual, targetResidual);
-				diagnostics_v2_mark(V2TimingPostThinkAck, now);
-				g_v2CmdSeen = false;
-				g_v2Pending = V2PendingNone;
-				episode_confirm_reset();
-				copy(g_v2Reason, charsmax(g_v2Reason), "NONE");
-				exercise_clear(hitgroup);
-				exercise_seed_trace(hitgroup);
-				v2_publish(now, hitgroup);
-				transport_complete(0);
+				v2_abort("RESET_STATE");
+				return HAM_IGNORED;
 			}
+			copy(g_v2Reason, charsmax(g_v2Reason), "NONE");
+			exercise_clear(hitgroup);
+			exercise_seed_trace(hitgroup);
+			v2_publish(now, mode, scenario, yaw, pitch, hitgroup);
+			transport_complete(0);
 		}
 		return HAM_IGNORED;
 	}
-	if (episode_phase() == EpisodeReady && g_v2Pending == V2PendingStart)
+	if (episode_phase() == EpisodeReady && engine_start_pending())
 	{
 		if (episode_start(now))
 		{
 			g_v2LastPostThink = now;
 			exercise_clear(hitgroup);
 			exercise_seed_trace(hitgroup);
-			g_v2Pending = V2PendingNone;
-			v2_publish(now, hitgroup);
+			engine_acknowledge_start();
+			v2_publish(now, mode, scenario, yaw, pitch, hitgroup);
 			transport_complete(0);
 		}
+		else v2_abort("START_TIME");
 		return HAM_IGNORED;
 	}
 	if (episode_phase() == EpisodeRunning)
-	{
-		if (now < g_v2LastPostThink || now >= 2000000.0)
-		{
-			transport_close_retry(now);
-			return HAM_IGNORED;
-		}
-		if (!episode_advance(now))
-		{
-			v2_abort("TIME_ROLLBACK");
-			return HAM_IGNORED;
-		}
-		exercise_accumulate(episode_elapsed_ms(), hitgroup);
-		g_v2LastPostThink = now;
-		v2_publish(now, hitgroup);
-		if (episode_phase() == EpisodeTerminal)
-		{
-			new skipped, unclassified;
-			exercise_read_diagnostics(skipped, unclassified);
-			server_print("[training_v2] TERMINAL elapsed_ms=%d skipped_ms=%d unclassified_ms=%d",
-				episode_elapsed_ms(), skipped, unclassified);
-			if (g_v2Pending == V2PendingControl)
-				transport_complete(0);
-			v2_dispatch_stop();
-		}
-		else if (g_v2Pending == V2PendingControl && g_v2CmdSeen
-			&& g_v2CommandSerial > g_v2BarrierSerial)
-		{
-			diagnostics_v2_mark(V2TimingPostThinkAck, now);
-			g_v2Pending = V2PendingNone;
-			g_v2CmdSeen = false;
-			transport_complete(0);
-		}
-	}
+		v2_update_running(now, mode, scenario, yaw, pitch, hitgroup);
 	return HAM_IGNORED;
+}
+
+bool:v2_update_running(Float:now, TrainingMode:mode, scenario,
+	Float:yaw, Float:pitch, hitgroup)
+{
+	if (episode_phase() != EpisodeRunning) return false;
+	if (now < g_v2LastPostThink || now >= 2000000.0)
+	{
+		transport_close_retry(now);
+		return false;
+	}
+	new elapsed;
+	if (!episode_preview_advance(now, elapsed))
+	{
+		v2_abort("TIME_ROLLBACK");
+		return false;
+	}
+	if (!exercise_accumulate(elapsed, hitgroup))
+	{
+		v2_abort("EXERCISE_UPDATE");
+		return false;
+	}
+	if (!episode_advance(now))
+	{
+		v2_abort("TIME_ROLLBACK");
+		return false;
+	}
+	g_v2LastPostThink = now;
+	if (!v2_publish(now, mode, scenario, yaw, pitch, hitgroup)) return false;
+	if (episode_phase() == EpisodeTerminal)
+	{
+		new skipped, unclassified;
+		exercise_read_diagnostics(skipped, unclassified);
+		server_print("[training_v2] TERMINAL elapsed_ms=%d skipped_ms=%d unclassified_ms=%d",
+			episode_elapsed_ms(), skipped, unclassified);
+		if (engine_control_pending()) transport_complete(0);
+		v2_dispatch_stop();
+	}
+	else if (engine_control_barrier_ready())
+	{
+		diagnostics_v2_mark(V2TimingPostThinkAck, now);
+		engine_acknowledge_control();
+		transport_complete(0);
+	}
+	return true;
 }
 
 public v2_on_frame()
@@ -209,7 +217,7 @@ public v2_on_frame()
 	}
 	++g_v2Frame;
 	diagnostics_v2_mark(V2TimingFrameEnter, now);
-	if (episode_phase() == EpisodeResetting && now >= g_v2ResetDeadline)
+	if (engine_reset_pending() && now >= engine_reset_deadline())
 	{
 		server_print("[training_v2] RESET timeout waiting for CmdStart/PostThink verification.");
 		v2_abort("RESET_TIMEOUT");
@@ -219,28 +227,33 @@ public v2_on_frame()
 		v2_abort("NO_POSTTHINK");
 	if (!engine_entities_ready() && episode_phase() >= EpisodeResetting && episode_phase() <= EpisodeTerminal)
 		v2_invalidate("ENTITIES");
-	engine_frame_control(now);
+	engine_frame_control(now, g_v2LastIntegrate);
+	g_v2LastIntegrate = now;
 	transport_frame(now);
 	return FMRES_IGNORED;
 }
 
-v2_publish(Float:now, hitgroup)
+bool:v2_publish(Float:now, TrainingMode:mode, scenario,
+	Float:yaw, Float:pitch, hitgroup)
 {
 	new legs, body, head, miss, streak, longest;
 	exercise_read_counters(legs, body, head, miss, streak, longest);
-	new TrainingMode:mode = g_v2Mode;
 	new EpisodePhase:phase = episode_phase();
-	if (phase != EpisodeReady && phase != EpisodeRunning && phase != EpisodeTerminal) return;
+	if (phase != EpisodeReady && phase != EpisodeRunning && phase != EpisodeTerminal) return false;
 	diagnostics_v2_mark(V2TimingSnapshot, now);
-	if (g_telSequence >= TRAINING_ID_MAX)
+	if (!telemetry_can_publish())
 	{
 		transport_close_retry(now);
-		return;
+		return false;
 	}
-	if (!telemetry_publish(episode_id(), g_v2Frame, now, phase, mode, g_v2Scenario,
-		episode_elapsed_ms(), g_v2Applied[1], g_v2Applied[0], hitgroup,
+	if (!telemetry_publish(episode_id(), g_v2Frame, now, phase, mode, scenario,
+		episode_elapsed_ms(), yaw, pitch, hitgroup,
 		legs, body, head, miss, streak, longest))
+	{
 		v2_invalidate("SNAPSHOT_INVALID");
+		return false;
+	}
+	return true;
 }
 
 v2_abort(const reason[])
@@ -260,12 +273,23 @@ v2_invalidate(const reason[])
 
 v2_on_transport_closed()
 {
-	g_v2DirectMovementActive = false;
+	engine_transport_closed();
 	v2_dispatch_stop();
 	v2_invalidate("TCP");
 }
 
 v2_on_transport_connected()
 {
-	g_v2DirectMovementActive = g_v2ControlMovement;
+	engine_transport_connected();
+}
+
+v2_on_engine_client_joined()
+{
+	if (episode_id() > 0 || episode_phase() != EpisodeUnavailable)
+		v2_invalidate("CLIENT");
+}
+
+v2_on_engine_entities_lost(const reason[])
+{
+	v2_invalidate(reason);
 }

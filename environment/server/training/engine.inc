@@ -16,7 +16,7 @@ enum V2Pending
 
 new g_v2Client, g_v2Target, g_v2Trace;
 new g_v2ClientUserid, g_v2TargetUserid;
-new g_v2CommandSerial, g_v2BarrierSerial, g_v2Frame;
+new g_v2CommandSerial, g_v2BarrierSerial;
 new g_v2Scenario, g_v2Action;
 new TrainingMode:g_v2Mode;
 new V2Pending:g_v2Pending;
@@ -24,11 +24,77 @@ new bool:g_v2CmdSeen, bool:g_v2ControlClient, bool:g_v2ControlDirect, bool:g_v2C
 new bool:g_v2DirectMovementActive, bool:g_v2TimingEnabled, bool:g_v2Prepared;
 new g_v2DiagnosticAction;
 new Float:g_v2Desired[3], Float:g_v2Applied[3], Float:g_v2ResetDeadline;
-new Float:g_v2LastPostThink, Float:g_v2LastIntegrate, Float:g_v2ResetPosition[2][3];
+new Float:g_v2ResetPosition[2][3];
 new Float:g_v2ConfiguredYawRate = V2_TURN_RATE, Float:g_v2ConfiguredPitchRate = 16.0;
 new g_v2ResetUserid[2];
 new g_v2ResetCmdSerial;
-new g_v2Reason[24];
+
+engine_session_started()
+{
+	g_v2CommandSerial = 0;
+	g_v2BarrierSerial = 0;
+	g_v2Scenario = 0;
+	g_v2Mode = TrainingNormal;
+	engine_stop();
+}
+
+engine_is_prepared() { return g_v2Prepared; }
+engine_reset_pending() { return g_v2Pending == V2PendingReset; }
+engine_start_pending() { return g_v2Pending == V2PendingStart; }
+engine_control_pending() { return g_v2Pending == V2PendingControl; }
+Float:engine_reset_deadline() { return g_v2ResetDeadline; }
+engine_request_start()
+{
+	g_v2Pending = V2PendingStart;
+	g_v2CmdSeen = false;
+}
+
+engine_acknowledge_start()
+{
+	g_v2Pending = V2PendingNone;
+	g_v2CmdSeen = false;
+}
+
+bool:engine_control_barrier_ready()
+{
+	return g_v2Pending == V2PendingControl && g_v2CmdSeen
+		&& g_v2CommandSerial > g_v2BarrierSerial;
+}
+
+engine_acknowledge_control()
+{
+	g_v2Pending = V2PendingNone;
+	g_v2CmdSeen = false;
+}
+
+bool:engine_confirm_reset_barrier(&Float:yawResidual, &Float:pitchResidual,
+	&Float:clientPositionResidual, &Float:targetPositionResidual)
+{
+	if (g_v2Pending != V2PendingReset
+		|| !g_v2CmdSeen || g_v2CommandSerial <= g_v2ResetCmdSerial)
+		return false;
+	if (!engine_verify_reset(yawResidual, pitchResidual, clientPositionResidual, targetPositionResidual))
+		return false;
+	g_v2Pending = V2PendingNone;
+	g_v2CmdSeen = false;
+	return true;
+}
+
+bool:engine_reset_identity_valid()
+{
+	return g_v2Pending == V2PendingReset
+		&& get_user_userid(g_v2Client) == g_v2ResetUserid[0]
+		&& get_user_userid(g_v2Target) == g_v2ResetUserid[1];
+}
+
+engine_read_sample(&TrainingMode:mode, &scenario, &Float:yaw, &Float:pitch, &hitgroup)
+{
+	mode = g_v2Mode;
+	scenario = g_v2Scenario;
+	yaw = g_v2Applied[1];
+	pitch = g_v2Applied[0];
+	hitgroup = engine_trace_target();
+}
 
 engine_init()
 {
@@ -92,8 +158,7 @@ public v2_client_putinserver(id)
 		g_v2Client = id;
 		g_v2ClientUserid = get_user_userid(id);
 		g_v2Prepared = false;
-		if (episode_id() > 0 || episode_phase() != EpisodeUnavailable)
-			v2_invalidate("CLIENT");
+		v2_on_engine_client_joined();
 	}
 }
 
@@ -101,19 +166,17 @@ public v2_client_disconnected(id)
 {
 	if (id == g_v2Client)
 	{
-		engine_release_buttons();
+		engine_stop();
 		g_v2Client = 0;
 		g_v2ClientUserid = 0;
-		g_v2Action = 0;
-		g_v2Pending = V2PendingNone;
-		v2_invalidate("CLIENT");
+		v2_on_engine_entities_lost("CLIENT");
 	}
 	if (id == g_v2Target)
 	{
 		g_v2Target = 0;
 		g_v2TargetUserid = 0;
 		g_v2Prepared = false;
-		v2_invalidate("TARGET");
+		v2_on_engine_entities_lost("TARGET");
 	}
 }
 
@@ -355,11 +418,11 @@ bool:engine_postthink_prepare(id)
 	return true;
 }
 
-engine_frame_control(Float:now)
+engine_frame_control(Float:now, Float:lastIntegrate)
 {
-	if (!g_v2ControlClient && !g_v2ControlDirect && !g_v2ControlMovement && g_v2Action && now > g_v2LastIntegrate)
+	if (!g_v2ControlClient && !g_v2ControlDirect && !g_v2ControlMovement && g_v2Action && now > lastIntegrate)
 	{
-		new Float:dt = now - g_v2LastIntegrate;
+		new Float:dt = now - lastIntegrate;
 		new Float:scale = g_v2Action >= 5 ? 0.70710678 : 1.0;
 		new Float:yawRate, Float:pitchRate;
 		training_control_rates(g_v2Mode, g_v2ConfiguredYawRate, g_v2ConfiguredPitchRate,
@@ -376,7 +439,6 @@ engine_frame_control(Float:now)
 			if (g_v2Desired[0] < -89.0) g_v2Desired[0] = -89.0;
 		}
 	}
-	g_v2LastIntegrate = now;
 }
 
 engine_trace_target()
@@ -406,6 +468,24 @@ bool:engine_control(action)
 	g_v2BarrierSerial = g_v2CommandSerial;
 	g_v2CmdSeen = false;
 	return true;
+}
+
+engine_stop()
+{
+	g_v2Action = 0;
+	g_v2Pending = V2PendingNone;
+	g_v2CmdSeen = false;
+	engine_release_buttons();
+}
+
+engine_transport_connected()
+{
+	g_v2DirectMovementActive = g_v2ControlMovement;
+}
+
+engine_transport_closed()
+{
+	g_v2DirectMovementActive = false;
 }
 
 engine_client_action(action)
