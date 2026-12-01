@@ -31,6 +31,12 @@ public plugin_init()
 	probe_require(telemetry_begin_session("0123456789abcdef0123456789abcdef"), "session");
 	new first[TRAINING_LINE_MAX + 1], second[TRAINING_LINE_MAX + 1];
 	probe_require(!telemetry_read_latest(first, charsmax(first)), "no initial snapshot");
+	probe_require(telemetry_publish(1, 98, 9.0, EpisodeReady, TrainingHead, 1, 0,
+		0.0, 0.0, 1, 0, 0, 0, 0, 0, 0), "first ready snapshot");
+	probe_require(telemetry_publish(1, 99, 11.0, EpisodeRunning, TrainingHead, 1, 1000,
+		0.0, 0.0, 1, 0, 0, 1000, 0, 1000, 1000), "running snapshot");
+	probe_require(!telemetry_publish(1, 100, 12.0, EpisodeRunning, TrainingHead, 1, 2000,
+		0.0, 0.0, 1, 0, 0, 999, 0, 999, 999), "reject backwards counters");
 	probe_require(telemetry_publish(1, 100, 13.25, EpisodeTerminal, TrainingHead, 1, 3250,
 		0.0, 0.0, 1, 0, 0, 3000, 250, 3000, 3000), "publish terminal");
 	probe_require(telemetry_read_latest(first, charsmax(first)), "read");
@@ -41,14 +47,18 @@ public plugin_init()
 	probe_require(episode_begin_reset() && episode_id() == 2, "next episode");
 	telemetry_invalidate();
 	probe_require(!telemetry_read_latest(second, charsmax(second)), "invalidate");
-	probe_require(episode_confirm_reset() && episode_start(15.0), "second start");
-	episode_abort();
-	probe_require(episode_phase() == EpisodeAborted && !episode_advance(16.0), "abort");
+	probe_require(episode_confirm_reset(), "second ready");
 	probe_require(!telemetry_publish(2, 102, 15.0, EpisodeReady, TrainingHead, 1, 0,
 		0.0, 0.0, 1, 1, 0, 0, 0, 0, 0), "reject inconsistent counters");
 	probe_require(telemetry_publish(2, 102, 15.0, EpisodeReady, TrainingHead, 1, 0,
 		0.0, 0.0, 1, 0, 0, 0, 0, 0, 0), "second snapshot");
 	probe_require(telemetry_read_latest(second, charsmax(second)) && !equal(first, second), "new version");
+	probe_require(episode_start(15.0), "second start");
+	episode_abort();
+	probe_require(episode_phase() == EpisodeAborted && !episode_advance(16.0), "abort");
+	telemetry_invalidate();
+	probe_require(!telemetry_publish(2, 103, 16.0, EpisodeReady, TrainingHead, 1, 0,
+		0.0, 0.0, 1, 0, 0, 0, 0, 0, 0), "reject invalidated episode");
 	probe_require(!telemetry_begin_session("0123456789abcdef0123456789abcdef"), "reject duplicate token");
 	server_print("[training_contract_probe] PASS");
 }
