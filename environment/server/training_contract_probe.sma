@@ -1,8 +1,11 @@
 // Isolated AMXX contract probe. Do not load together with the gameplay plugin.
 #include <amxmodx>
+#include <fakemeta>
+#include <cstrike>
 #include "training/contract_types.inc"
 #include "training/episode.inc"
 #include "training/telemetry.inc"
+#include "training/exercise_counters.inc"
 
 probe_require(bool:condition, const message[])
 {
@@ -60,5 +63,23 @@ public plugin_init()
 	probe_require(!telemetry_publish(2, 103, 16.0, EpisodeReady, TrainingHead, 1, 0,
 		0.0, 0.0, 1, 0, 0, 0, 0, 0, 0), "reject invalidated episode");
 	probe_require(!telemetry_begin_session("0123456789abcdef0123456789abcdef"), "reject duplicate token");
+	exercise_clear(HIT_HEAD);
+	probe_require(exercise_accumulate(0, HIT_HEAD), "zero interval");
+	probe_require(exercise_accumulate(1, HIT_HEAD), "one ms");
+	probe_require(exercise_accumulate(101, HIT_LEFTARM), "100 ms previous head");
+	probe_require(exercise_accumulate(202, HIT_LEFTARM), "101 ms skipped");
+	probe_require(exercise_accumulate(203, HIT_GENERIC), "unclassified arm");
+	probe_require(exercise_accumulate(204, HIT_HEAD), "miss");
+	probe_require(exercise_accumulate(205, HIT_HEAD), "new head streak");
+	probe_require(!exercise_accumulate(204, HIT_HEAD), "reject backwards scoring time");
+	new legs, body, head, miss, streak, longest, skipped, unclassified;
+	exercise_read_counters(legs, body, head, miss, streak, longest);
+	exercise_read_diagnostics(skipped, unclassified);
+	probe_require(legs == 0 && body == 0 && head == 102 && miss == 1, "interval accounting");
+	probe_require(streak == 1 && longest == 101 && skipped == 101 && unclassified == 1, "streak and gaps");
+	exercise_clear(HIT_GENERIC);
+	exercise_read_counters(legs, body, head, miss, streak, longest);
+	exercise_read_diagnostics(skipped, unclassified);
+	probe_require(head == 0 && miss == 0 && streak == 0 && longest == 0 && skipped == 0 && unclassified == 0, "reset counters");
 	server_print("[training_contract_probe] PASS");
 }
