@@ -5,6 +5,7 @@ param(
     [switch]$Training,
     [switch]$AimTraining,
     [switch]$ModularAimTraining,
+    [switch]$TrainingContractProbe,
     [ValidateRange(1024, 65535)]
     [int]$TrainingPort = 27032,
     [switch]$TimingProbe,
@@ -20,7 +21,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if ($ModularAimTraining -and -not $AimTraining) { throw '-ModularAimTraining requires -AimTraining.' }
+if (($ModularAimTraining -or $TrainingContractProbe) -and -not $AimTraining) { throw 'Experimental plugin options require -AimTraining.' }
+if ($TrainingContractProbe -and ($ModularAimTraining -or $TimingProbe -or $DiagnosticClientControl -or $DiagnosticDirectControl -or $DiagnosticDirectMovement)) {
+    throw 'The isolated contract probe cannot be combined with gameplay diagnostics.'
+}
 if ($Training -and $AimTraining) {
     throw 'Select either movement or aim training.'
 }
@@ -77,8 +81,10 @@ $instancePath = Join-Path $projectPath "work/cs16/$instanceName"
 $amxxConfig = "addons/amxmodx/configs_counterstrafe_$GamePort"
 # GoldSrc truncates +command arguments at a hyphen.
 $configName = "counterstrafe_$GamePort.cfg"
-$pluginName = "$instanceName.amxx"
-$pluginSource = if ($ModularAimTraining) {
+$pluginName = if ($TrainingContractProbe) { "$instanceName-contract-probe.amxx" } elseif ($ModularAimTraining) { "$instanceName-modular.amxx" } else { "$instanceName.amxx" }
+$pluginSource = if ($TrainingContractProbe) {
+    'training_contract_probe.sma'
+} elseif ($ModularAimTraining) {
     'training_environment.sma'
 } elseif ($AimTraining) {
     'aim_hall.sma'
@@ -110,11 +116,11 @@ try {
         '-iwork/cs16/server/cstrike/addons/amxmodx/scripting/include'
         "-o$compiled"
     )
-    if ($ModularAimTraining) {
+    if ($ModularAimTraining -or $TrainingContractProbe) {
         $compilerArgs += '-ienvironment/server'
+        # Only remove the generated output for the selected experimental plugin.
+        if (Test-Path -LiteralPath $compiled) { Remove-Item -LiteralPath $compiled -Force }
     }
-    # Do not mistake a stale output file for a successful compilation.
-    if (Test-Path -LiteralPath $compiled) { Remove-Item -LiteralPath $compiled -Force }
     & $compiler @compilerArgs | Out-Host
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $compiled -PathType Leaf)) {
         throw "Could not compile $pluginSource."
