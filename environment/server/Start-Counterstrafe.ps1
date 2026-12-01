@@ -6,6 +6,7 @@ param(
     [switch]$AimTraining,
     [switch]$ModularAimTraining,
     [switch]$TrainingContractProbe,
+    [string]$RconPassword,
     [ValidateRange(1024, 65535)]
     [int]$TrainingPort = 27032,
     [switch]$TimingProbe,
@@ -154,6 +155,10 @@ $gameConfig = @(
     'sv_allowdownload 1'
     'sv_allowupload 0'
 )
+if ($RconPassword) {
+    if ($RconPassword -notmatch '^[a-f0-9]{32}$') { throw 'Diagnostic RCON password must be a 32 hex token.' }
+    $gameConfig += "rcon_password $RconPassword"
+}
 
 if ($Training -or $AimTraining) {
     $gameConfig += @('mp_auto_join_team 1', 'humans_join_team ct', 'mp_timelimit 0')

@@ -79,7 +79,7 @@ def client_trace(path, hz):
     return pid, sorted(moves), by_thread, publications, sorted(motion_inputs), fallbacks
 
 
-def server_trace(path, pairs, to_ms):
+def server_trace(path, pairs, to_ms, protocol="legacy"):
     entries = defaultdict(dict)
     frames = []
     with path.open(encoding="utf-8") as stream:
@@ -92,6 +92,16 @@ def server_trace(path, pairs, to_ms):
             elif event not in ("INPUT_READ", "INPUT_POLL", "POSTTHINK_APPLIED"):
                 entries[int(row["request_id"])][event] = row
     require(any("DUMP_BEGIN" in rows for rows in entries.values()), "incomplete server trace")
+    if protocol == "2":
+        # V2 START/CONTROL are separate RPCs. The consumer action span cannot
+        # identify them individually; do not manufacture a legacy request join.
+        reset_targets = {}
+        for c, _ in pairs:
+            if c["command"] == "STATE HEADRESET 1" and "control_trial" in c:
+                # Independent expected view of HEAD scenario 1 (distance 320).
+                reset_targets[c["control_trial"]] = {"yaw": 0.0, "pitch": math.degrees(math.atan(10 / 320))}
+        games = [float(f["get_gametime_seconds"]) for f in frames]
+        return {}, reset_targets, stats([(b - a) * 1000 for a, b in zip(games, games[1:]) if b > a]), None
     requests = [rows for rows in entries.values()
                 if rows.get("PARSE", {}).get("request_kind") in ("RESET", "STEP", "SAMPLE")]
     requests_to_match = []
@@ -159,6 +169,7 @@ def summarize_group(group, counts):
 
 def summarize(directory, expected_mode):
     header, *consumer = read_jsonl(directory / "consumer.jsonl")
+    consumer = [row for row in consumer if "command" in row]
     pairs = list(zip(consumer, read_jsonl(directory / "receiver.jsonl"), strict=True))
     hz = header["qpc_hz"]
     require(hz > 0, "invalid QPC frequency")
@@ -166,7 +177,8 @@ def summarize(directory, expected_mode):
     pid, commands, camera, events, _, fallbacks = client_trace(directory / "timing-client.bin", hz)
     command_times = [event[0] for event in commands]
     camera_times = {thread: [row[0] for row in rows] for thread, rows in camera.items()}
-    steps, reset_targets, server_period, epoch = server_trace(directory / "timing_server.csv", pairs, ms)
+    protocol = header.get("training_protocol", "legacy")
+    steps, reset_targets, server_period, epoch = server_trace(directory / "timing_server.csv", pairs, ms, protocol)
     direct = expected_mode in ("direct", "shm")
     timing_key = "local_input" if direct else "action"
     if direct:
@@ -234,7 +246,7 @@ def summarize(directory, expected_mode):
             start, ack = r[timing_key]
             finish = segments[segment + 1][0][2][timing_key][0]
             require(0 < start <= ack and finish > start, "invalid command boundaries")
-            step = steps[index] if not direct else {}
+            step = steps[index] if not direct and protocol != "2" else {}
             action = int(first["command"].split()[-1])
             sign = (1 if action in (1, 4) else -1) if action else 0
             key = f"{axis}.{kind}"
@@ -350,7 +362,8 @@ def summarize(directory, expected_mode):
             last_publish = frames[-1][3]
     require(first_publish is not None, "no trial passed reset check")
     require(commands_in_window, "no active usercmd during control windows")
-    require((expected_mode == "client") == (emitted > 0), "server trace disagrees with requested control path")
+    if protocol != "2":
+        require((expected_mode == "client") == (emitted > 0), "server trace disagrees with requested control path")
     publications = last_captured["sequence"] - first_captured["sequence"] + 1
     swaps = last_captured["swap"] - first_captured["swap"] + 1
     turn_visual_effect = [
@@ -360,6 +373,8 @@ def summarize(directory, expected_mode):
     ]
     return {
         "mode": expected_mode,
+        "training_protocol": protocol,
+        "server_request_join": "unavailable_v2" if protocol == "2" else "legacy",
         **({"shared_input": {**shared["summary"], "poll_fallbacks": fallbacks}} if shared else {}),
         "pid": pid, "trials": len(trials), "trials_rejected_at_reset": rejected,
         "reset_acks_off_target": reset_ack_diff,
@@ -369,8 +384,8 @@ def summarize(directory, expected_mode):
         "joined_frames": pixel_index,
         "swaps_without_publication": swaps - publications,
         "publications_without_delivered_frame": publications - pixel_index,
-        "server_relay_marks": emitted,
-        "server_step_requests": len(steps),
+        "server_relay_marks": None if protocol == "2" else emitted,
+        "server_step_requests": None if protocol == "2" else len(steps),
         "server_clock_alignment_width_ms": epoch[1] - epoch[0] if epoch is not None else None,
         "foreground_usercmd": sum(event[3] for event in commands_in_window),
         "active_usercmd": len(commands_in_window),
@@ -437,21 +452,28 @@ def shared_trace(directory, hz):
 
 def summarize_movement(directory, shared=False):
     header, *consumer = read_jsonl(directory / "consumer.jsonl")
+    consumer = [row for row in consumer if "command" in row]
     pairs = list(zip(consumer, read_jsonl(directory / "receiver.jsonl"), strict=True))
     hz = header["qpc_hz"]
     ms = lambda ticks: ticks * 1000 / hz
     shared = shared_trace(directory, hz) if shared else None
     pid, angles, _, _, commands, fallbacks = client_trace(directory / "timing-client.bin", hz)
     require(commands, "movement logger did not record valid active usercmd")
-    steps, _, period, epoch = server_trace(directory / "timing_server.csv", pairs, ms)
-    require(epoch is not None, "server clock alignment unavailable")
+    protocol = header.get("training_protocol", "legacy")
+    steps, _, period, epoch = server_trace(directory / "timing_server.csv", pairs, ms, protocol)
+    if protocol != "2":
+        require(epoch is not None, "server clock alignment unavailable")
     require(all(pairs[i][0]["command"] == "STATE STEP 0" and "STUFF_CMD_SENT" not in r
                 for i, r in steps.items()), "direct probe used a server input relay")
     with (directory / "timing_server.csv").open(encoding="utf-8") as stream:
+        server_rows = list(csv.DictReader(stream))
+        if protocol == "2":
+            require(all(int(r["action"]) == 0 for r in server_rows if r["event"] == "CONTROL_ACCEPTED"),
+                    "SHM movement probe sent nonneutral server control")
         server = [(int(r["tickcount_raw"]) + sum(epoch) / 2,
                    tuple(float(r[f"origin_{axis}"]) for axis in "xyz"),
                    tuple(float(r[f"velocity_{axis}"]) for axis in "xyz"))
-                  for r in csv.DictReader(stream) if r["event"] == "POSTTHINK_APPLIED"]
+                  for r in server_rows if r["event"] == "POSTTHINK_APPLIED"] if epoch is not None else []
     phases = defaultdict(list)
     for c, r in pairs:
         require(c["command"] == r["command"] and c["sequence"] == r["sequence"], "movement trace join mismatch")
@@ -512,10 +534,11 @@ def summarize_movement(directory, shared=False):
     after_f = phases["final_stop"][-1][1]["candidates"][-1]
     return {
         **({"shared_input": {**shared["summary"], "poll_fallbacks": fallbacks}} if shared else {}),
-        "pid": pid, "server_step_requests": len(steps), "game_period_ms": period,
+        "pid": pid, "server_step_requests": None if protocol == "2" else len(steps), "game_period_ms": period,
+        "training_protocol": protocol, "server_position_analysis_available": epoch is not None,
         "observed_swap_fps": (after_f["swap"] - before_f["swap"]) * 1000 / ms(after_f["ready"] - before_f["ready"]),
         "foreground_usercmd": sum(row[3] for row in angles), "active_usercmd": len(angles),
-        "clock_alignment_width_ms": epoch[1] - epoch[0],
+        "clock_alignment_width_ms": epoch[1] - epoch[0] if epoch is not None else None,
         "stall_last_publish_to_movement_release_ms": ms(released - lease_start) if released else None,
         "stall_tail_yaw_delta_deg": angle_delta(stall_tail[-1][2], stall_tail[0][2]) if stall_tail else None,
         "writer_fault": fault,

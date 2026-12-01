@@ -16,8 +16,11 @@ try {
         if ($server.HasExited) { throw "Contract probe server exited: $($server.ExitCode). See $stdout and $stderr." }
         if (Test-Path -LiteralPath $stdout) {
             $log = Get-Content -LiteralPath $stdout -Raw
-            if ($log -match '\[training_contract_probe\] PASS') {
-                Write-Output 'Training contract probe PASS'
+            if ($log -match '\[AMXX\] Plugin says: ([^\r\n]+)') {
+                throw "Contract probe failed: $($Matches[1]). See $stdout."
+            }
+            if ($log -match '\[training_contract_probe\] PASS \((\d+) assertions\)') {
+                Write-Output "Training contract probe PASS ($($Matches[1]) assertions)"
                 return
             }
         }

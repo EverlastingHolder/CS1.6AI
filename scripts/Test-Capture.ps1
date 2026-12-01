@@ -5,6 +5,8 @@ param(
     [switch]$VerifyPixels, [string]$OutputDirectory, [string]$ProfileDirectory,
     [switch]$VerifyTelemetryPixels, [switch]$TimingMatrix,
     [switch]$ModularAimTraining,
+    [switch]$TrainingAcceptance,
+    [switch]$TrainingFaults,
     [ValidateSet('server','client','direct','shm')][string]$ControlMatrix,
     [switch]$DirectMovement, [switch]$InputEndurance,
     [ValidateRange(1,8)][int]$ControlRepeats = 6,
@@ -41,6 +43,11 @@ $originalDirectInbox = $env:CS16_CAPTURE_DIRECT_INBOX
 $originalDirectMovement = $env:CS16_CAPTURE_DIRECT_MOVEMENT
 $originalShmSession = $env:CS16_CAPTURE_SHM_SESSION
 $originalEndurance = $env:CS16_CAPTURE_INPUT_ENDURANCE
+$originalTrainingProtocol = $env:CS16_TRAINING_PROTOCOL
+$originalTrainingAcceptance = $env:CS16_TRAINING_ACCEPTANCE
+$originalKeepGame = $env:CS16_TRAINING_KEEP_GAME
+$ownedGame = $null
+$profile = $null
 $directMailbox = $null
 try {
     $env:CS16_CAPTURE_PROFILE = $null
@@ -56,6 +63,15 @@ try {
     $env:CS16_CAPTURE_DIRECT_MOVEMENT = $null
     $env:CS16_CAPTURE_SHM_SESSION = $null
     $env:CS16_CAPTURE_INPUT_ENDURANCE = $null
+    $env:CS16_TRAINING_PROTOCOL = if ($ModularAimTraining) { '2' } else { $null }
+    $env:CS16_TRAINING_ACCEPTANCE = if ($TrainingAcceptance) { '1' } else { $null }
+    $env:CS16_TRAINING_KEEP_GAME = if ($TrainingFaults) { '1' } else { $null }
+    if ($TrainingFaults -and (-not $ModularAimTraining -or -not $ProfileDirectory)) {
+        throw '-TrainingFaults requires -ModularAimTraining and a fresh -ProfileDirectory.'
+    }
+    if ($TrainingAcceptance -and -not $ProfileDirectory) {
+        throw '-TrainingAcceptance requires a fresh -ProfileDirectory.'
+    }
     if ($ControlMatrix -and $TimingMatrix) { throw 'Select one diagnostic matrix.' }
     $usesTiming = $TimingMatrix -or [bool]$ControlMatrix
     if ($TimingMatrix -and (-not $ProfileDirectory -or $VerifyTelemetryPixels)) {
@@ -92,9 +108,7 @@ try {
             throw 'Run pixel readback separately from performance profiling, or in an isolated SHM movement probe.'
         }
         $profile = (New-Item -ItemType Directory -Force -Path $ProfileDirectory).FullName
-        foreach ($name in 'receiver.jsonl','consumer.jsonl','telemetry-luma.bin','timing-client.bin','timing_server.csv','receiver-error.txt','shm-input.json') {
-            if (Test-Path -LiteralPath (Join-Path $profile $name)) { throw "Profile already exists in $profile." }
-        }
+        if (@(Get-ChildItem -LiteralPath $profile -Force).Count) { throw "Profile directory must be empty: $profile" }
         $env:CS16_CAPTURE_PROFILE = Join-Path $profile 'receiver.jsonl'
         if ($VerifyTelemetryPixels) { $env:CS16_CAPTURE_TELEMETRY_PIXELS = '1' }
         if ($usesTiming) {
@@ -120,6 +134,10 @@ try {
     if (-not $existingServer) {
         $serverOptions = @{ AimTraining = $true }
         if ($ModularAimTraining) { $serverOptions.ModularAimTraining = $true }
+        if ($TrainingFaults) {
+            $diagnosticRcon = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(16)).ToLowerInvariant()
+            $serverOptions.RconPassword = $diagnosticRcon
+        }
         if ($usesTiming) {
             $serverOptions.TimingProbe = $true
             if ($PSBoundParameters.ContainsKey('TimingServerTickrate')) {
@@ -144,12 +162,38 @@ try {
     }
     $arguments = @((Join-Path $output 'backbuffer-bench32.exe'), $game, "$Frames")
     if ($VerifyPixels) { $arguments += '--verify-pixels' }
+    $gameCheckClock = [Diagnostics.Stopwatch]::StartNew()
+    $serverCpuBefore = if ($server) { $server.TotalProcessorTime.TotalMilliseconds } else { $null }
     & (Join-Path $output 'hip-smoke.exe') @arguments
-    if ($LASTEXITCODE -ne 0) {
+    $smokeExitCode = $LASTEXITCODE
+    if ($TrainingFaults) {
+        $retained = @(Get-Process -Name hl -ErrorAction SilentlyContinue)
+        if ($retained.Count -eq 1 -and $retained[0].Path -eq $game) { $ownedGame = $retained }
+    }
+    if ($smokeExitCode -ne 0) {
         if ($ProfileDirectory -and (Test-Path -LiteralPath (Join-Path $profile 'receiver-error.txt'))) {
             Get-Content -LiteralPath (Join-Path $profile 'receiver-error.txt') | Out-Host
         }
         throw 'Capture smoke failed.'
+    }
+    if ($TrainingAcceptance -and $ControlMatrix -eq 'shm') {
+        & (Join-Path $PSScriptRoot 'Test-TrainingTerminalNeutral.ps1') -ProfileDirectory $profile |
+            Set-Content -LiteralPath (Join-Path $profile 'terminal-neutral-check.json') -Encoding utf8
+        Write-Output 'Terminal SHM neutral PASS (publication before reply and matching APPLIED).'
+    }
+    $gameCheckClock.Stop()
+    if ($ProfileDirectory -and $server) {
+        $server.Refresh()
+        @{
+            plugin = $(if ($ModularAimTraining) { 'v2' } else { 'legacy' })
+            frames = $Frames
+            diagnostic_fps = $DiagnosticFps
+            server_tickrate = $TimingServerTickrate
+            wall_ms = $gameCheckClock.Elapsed.TotalMilliseconds
+            server_cpu_ms = $server.TotalProcessorTime.TotalMilliseconds - $serverCpuBefore
+            scope = 'whole game check including client startup, smoke, and diagnostic matrix; one-core CPU time'
+        } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $profile 'server-load.json') -Encoding utf8
+        Copy-Item -LiteralPath (Join-Path $root 'work/cs16/counterstrafe-27033/stdout.txt') -Destination (Join-Path $profile 'server_stdout.txt') -Force
     }
     if ($usesTiming) {
         Copy-Item -LiteralPath $server.TimingProbeOutputPath -Destination (Join-Path $profile 'timing_server.csv')
@@ -158,6 +202,41 @@ try {
         }
         if ($ControlMatrix) {
             Copy-Item -LiteralPath (Join-Path $root 'work/cs16/counterstrafe-27033/stdout.txt') -Destination (Join-Path $profile 'server_stdout.txt')
+        }
+    }
+    if ($TrainingFaults) {
+        $ownedGame = @(Get-Process -Name hl -ErrorAction Stop)
+        if ($ownedGame.Count -ne 1 -or $ownedGame[0].Path -ne $game) { throw 'Cannot identify retained diagnostic game client.' }
+        $ownershipPath = Join-Path $profile 'owned-processes.json'
+        @{
+            run_id = [Guid]::NewGuid().ToString('N')
+            game_pid = $ownedGame[0].Id
+            game_path = $ownedGame[0].Path
+            game_start_ticks = $ownedGame[0].StartTime.ToUniversalTime().Ticks.ToString()
+            server_pid = $server.Id
+            server_path = $server.Path
+            server_start_ticks = $server.StartTime.ToUniversalTime().Ticks.ToString()
+            game_port = 27033
+            training_port = 27034
+        } | ConvertTo-Json | Set-Content -LiteralPath $ownershipPath -Encoding utf8
+        & (Join-Path $PSScriptRoot 'Test-TrainingLifecycle.ps1') -OwnershipManifest $ownershipPath -GamePort 27033 -TrainingPort 27034 -RconPassword $diagnosticRcon -OutputDirectory (Join-Path $profile 'lifecycle')
+        # Rejoin the same live HLDS with a new owned client and a fresh receiver
+        # session. Keep the primary acceptance traces intact.
+        $returnProfile = (New-Item -ItemType Directory -Path (Join-Path $profile 'client_return')).FullName
+        $savedProfile = $env:CS16_CAPTURE_PROFILE
+        $savedAcceptance = $env:CS16_TRAINING_ACCEPTANCE
+        $savedKeepGame = $env:CS16_TRAINING_KEEP_GAME
+        try {
+            $env:CS16_CAPTURE_PROFILE = Join-Path $returnProfile 'receiver.jsonl'
+            $env:CS16_TRAINING_ACCEPTANCE = $null
+            $env:CS16_TRAINING_KEEP_GAME = $null
+            & (Join-Path $output 'hip-smoke.exe') (Join-Path $output 'backbuffer-bench32.exe') $game 8
+            if ($LASTEXITCODE -ne 0) { throw 'Client return on the existing HLDS failed.' }
+            Set-Content -LiteralPath (Join-Path $returnProfile 'passed.txt') -Value 'New client and TCP session rejoined the same live HLDS; reset, START, SAMPLE and GPU smoke passed.'
+        } finally {
+            $env:CS16_CAPTURE_PROFILE = $savedProfile
+            $env:CS16_TRAINING_ACCEPTANCE = $savedAcceptance
+            $env:CS16_TRAINING_KEEP_GAME = $savedKeepGame
         }
     }
 } finally {
@@ -176,10 +255,28 @@ try {
     $env:CS16_CAPTURE_DIRECT_MOVEMENT = $originalDirectMovement
     $env:CS16_CAPTURE_SHM_SESSION = $originalShmSession
     $env:CS16_CAPTURE_INPUT_ENDURANCE = $originalEndurance
+    $env:CS16_TRAINING_PROTOCOL = $originalTrainingProtocol
+    $env:CS16_TRAINING_ACCEPTANCE = $originalTrainingAcceptance
+    $env:CS16_TRAINING_KEEP_GAME = $originalKeepGame
+    if ($ownedGame) {
+        foreach ($process in $ownedGame) {
+            $process.Refresh()
+            if (-not $process.HasExited) { Stop-Process -InputObject $process -Force }
+            $process.Dispose()
+        }
+    }
     if ($server) {
         if (-not $server.HasExited) { Stop-Process -InputObject $server -Force }
         $server.WaitForExit()
         $server.Dispose()
+        if ($profile) {
+            foreach ($file in 'stdout','stderr') {
+                $sourceLog = Join-Path $root "work/cs16/counterstrafe-27033/$file.txt"
+                if (Test-Path -LiteralPath $sourceLog) {
+                    Copy-Item -LiteralPath $sourceLog -Destination (Join-Path $profile "server_$file.txt") -Force
+                }
+            }
+        }
     }
     if ($directMailbox) {
         foreach ($file in $directMailbox.Owned) { Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue }

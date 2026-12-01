@@ -20,7 +20,7 @@ use shm_control::ShmControl;
 use gpu_device::GraphicsDevice;
 use gpu_preprocess::GpuPreprocessor;
 use profile::stamp;
-use game_bridge::{AimBridge, state_json, BRIDGE_ADDRESS, ATTEMPT_MS};
+use game_bridge::{AimBridge, state_json, BRIDGE_ADDRESS};
 const WIDTH: usize = 1280;
 const HEIGHT: usize = 720;
 
@@ -86,6 +86,32 @@ fn write_json_line(stream: &mut TcpStream, value: &serde_json::Value) -> Result<
     stream.write_all(b"\n")?;
     stream.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod command_validation_tests {
+    #[test]
+    fn invalid_legacy_state_step_is_rejected_before_episode_start() {
+        for text in ["STEP abc", "STEP 5", "STEP 0 extra", "STEP -1"] {
+            assert!(super::state_step_needs_start(text, false).is_err());
+        }
+        assert!(super::state_step_needs_start("STEP 1", true).is_err());
+        assert!(super::state_step_needs_start("STEP 0", true).unwrap());
+    }
+
+    #[test]
+    fn explicit_control_and_sample_do_not_implicitly_start() {
+        assert!(!super::state_step_needs_start("CONTROL 999", false).unwrap());
+        assert!(!super::state_step_needs_start("SAMPLE", false).unwrap());
+        assert!(super::state_step_needs_start("STEP 4", false).unwrap());
+    }
+}
+
+fn state_step_needs_start(command: &str, direct: bool) -> Result<bool> {
+    let Some(text) = command.strip_prefix("STEP ") else { return Ok(false); };
+    let action: usize = text.parse().context("invalid legacy state STEP action")?;
+    ensure!(action <= 4 && (!direct || action == 0), "unsupported legacy state STEP action");
+    Ok(true)
 }
 
 struct CommandTrace {
@@ -162,6 +188,14 @@ impl LocalInput {
             Self::Cfg(input) => input.stop().map(|_| ()),
             Self::Shared(input) => input.stop().map(|_| ()),
         }
+    }
+}
+
+impl Drop for LocalInput {
+    fn drop(&mut self) {
+        // Also runs when a bridge/consumer error unwinds the receive loop.
+        // The existing client lease remains the fallback if publication fails.
+        let _ = self.stop();
     }
 }
 
@@ -255,6 +289,7 @@ fn run() -> Result<()> {
         "hip_size": allocation_bytes, "hip_bytes": frame_bytes, "hip_type": 5,
         "width": WIDTH, "height": HEIGHT, "format": "BGRA8", "adapter": graphics.name,
     }))?;
+    let command_result = (|| -> Result<()> {
     let mut last_action = None;
     loop {
         let mut line = String::new();
@@ -308,8 +343,9 @@ fn run() -> Result<()> {
             continue;
         }
         if let Some(server_command) = command.strip_prefix("STATE ") {
-            let reset = server_command.starts_with("HEADRESET ") || server_command.starts_with("HEADRESETX ");
-            if reset {
+            let reset = server_command.starts_with("HEADRESET ") || server_command.starts_with("HEADRESETX ")
+                || server_command.starts_with("RESET ");
+            if reset || server_command == "STOP" {
                 match &mut direct {
                     Some(LocalInput::Cfg(input)) => { input.stop()?; }
                     Some(LocalInput::Shared(input)) => {
@@ -320,24 +356,33 @@ fn run() -> Result<()> {
                 }
             }
             trace.action[0] = stamp(profiling);
+            if bridge.is_v2() && state_step_needs_start(server_command, direct.is_some())? {
+                bridge.start_if_ready()?;
+            }
             let state = bridge.state(server_command)?;
             trace.action[1] = stamp(profiling);
+            if bridge.is_terminal(&state) {
+                if let Some(mailbox) = &mut direct { mailbox.stop()?; }
+            }
             if reset {
                 last_action = None;
             }
-            reply(&mut consumer, json!({"state":state_json(state),"frame_bytes":0}), trace, &mut rows, command)?;
+            reply(&mut consumer, json!({"state":state_json(state),"snapshot":bridge.snapshot_json(),"frame_bytes":0}), trace, &mut rows, command)?;
             continue;
         }
         let sample_state = if command == "FRAME" { false } else if let Some(text) = command.strip_prefix("INPUT ") {
             ensure!(movement_probe, "input mask requires the movement probe");
-            let mailbox = direct.as_mut().context("input mask requires direct control")?;
             let bits = text.parse::<u16>()?;
+            ensure!(bits <= 0x3ff, "input mask exceeds the supported ten bits");
+            bridge.start_if_ready()?;
+            let mailbox = direct.as_mut().context("input mask requires direct control")?;
             let begin = qpc_now()?;
             if mailbox.publish(bits)? { trace.local_input = [begin, qpc_now()?]; }
             true
         } else if let Some(text) = command.strip_prefix("STEP ") {
             let action: usize = text.parse()?;
             ensure!(action <= 4, "unsupported aim-hall action");
+            bridge.start_if_ready()?;
             if let Some(mailbox) = &mut direct {
                 let bits = if action == 0 { 0 } else { 1 << (action - 1) };
                 let begin = qpc_now()?;
@@ -362,11 +407,12 @@ fn run() -> Result<()> {
             let state = bridge.state("SAMPLE")?;
             trace.sample[1] = stamp(profiling);
             response["state"] = state_json(state);
-            if state.ms >= ATTEMPT_MS {
+            response["snapshot"] = json!(bridge.snapshot_json());
+            if bridge.is_terminal(&state) {
                 if let Some(mailbox) = &mut direct {
                     mailbox.stop()?;
                 } else if last_action != Some(0) {
-                    bridge.state("STEP 0")?;
+                    bridge.stop();
                     last_action = Some(0);
                 }
                 reply(&mut consumer, response, trace, &mut rows, command)?;
@@ -392,6 +438,15 @@ fn run() -> Result<()> {
         reply(&mut consumer, response, trace, &mut rows, command)?;
         if let Some(LocalInput::Shared(input)) = &mut direct { input.collect()?; }
     }
+    Ok(())
+    })();
+    if command_result.is_err() {
+        // Request local neutral before AimBridge's network cleanup can wait
+        // on a failed server. Preserve the partial trace for fault diagnosis.
+        if let Some(mailbox) = &mut direct { let _ = mailbox.stop(); }
+        if let Some(path) = &profile_path { let _ = profile::save(path, &rows); }
+    }
+    command_result?;
     if let Some(path) = profile_path { profile::save(&path, &rows)?; }
     Ok(())
 }

@@ -119,7 +119,7 @@ bool:telemetry_publish(episode, frame, Float:gameTime, EpisodePhase:phase, Train
 		"SNAP %s %d %d %d %.6f %s %s %d %d %d %.3f %.3f %d %d %d %d %d %d %d^n",
 		g_telSession, episode, nextSequence, frame, gameTime, phaseName, modeName,
 		scenario, TRAINING_ATTEMPT_MS, elapsed, yaw, pitch, hitgroup, legs, body, head, miss, streak, longest);
-	if (length <= 0 || length >= TRAINING_LINE_MAX || candidate[length - 1] != '^n')
+	if (length <= 0 || length > TRAINING_LINE_MAX || candidate[length - 1] != '^n')
 		return false;
 	copy(g_telPayload, charsmax(g_telPayload), candidate);
 	g_telSequence = nextSequence;

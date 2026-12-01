@@ -1,6 +1,8 @@
 //! Diagnostic consumer, not an agent. The default path never downloads pixels.
 #[path = "hip-smoke/control_probe.rs"]
 mod control_probe;
+#[path = "hip-smoke/training_probe.rs"]
+mod training_probe;
 use anyhow::{Context, Result, ensure};
 use capture_hip::ImportedFrame;
 use cubecl_hip_sys::{hipSetDevice, hipMalloc, hipFree, hipMemcpy, hipMemcpyKind_hipMemcpyDeviceToHost};
@@ -61,6 +63,7 @@ impl Trace {
                 "send": start, "sent": sent, "received": received, "parsed": parsed,
                 "request_bytes": command.len()+1, "response_bytes": bytes,
                 "sequence": value["hip_sequence"], "ready": value["ready_qpc"], "state": value["state"],
+                "snapshot": value["snapshot"],
             }));
         }
         Ok(value)
@@ -84,7 +87,8 @@ impl Trace {
         let mut frequency = 0;
         ensure!(unsafe { QueryPerformanceFrequency(&mut frequency) } != 0, "missing QPC frequency");
         let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
-        writeln!(file, "{}", serde_json::json!({"qpc_hz":frequency}))?;
+        writeln!(file, "{}", serde_json::json!({"qpc_hz":frequency,
+            "training_protocol": std::env::var("CS16_TRAINING_PROTOCOL").unwrap_or_else(|_| "legacy".to_owned())}))?;
         for row in &self.rows {
             serde_json::to_writer(&mut file, row)?;
             file.write_all(b"\n")?;
@@ -198,7 +202,8 @@ fn main() -> Result<()> {
     let mut command=Command::new(launcher);
     command.arg(game).arg("--hip")
         .env("CS16_CAPTURE_PORT",listener.local_addr()?.port().to_string())
-        .env("CS16_CAPTURE_BACKGROUND","1").env("CS16_CAPTURE_KEEP_GAME_OPEN","0")
+        .env("CS16_CAPTURE_BACKGROUND","1")
+        .env("CS16_CAPTURE_KEEP_GAME_OPEN", if std::env::var_os("CS16_TRAINING_KEEP_GAME").is_some() { "1" } else { "0" })
         .env_remove("CS16_CAPTURE_VERIFY_PIXELS");
     if verify { command.env("CS16_CAPTURE_VERIFY_PIXELS","1"); }
     let mut child=Launcher(command.spawn()?);
@@ -290,6 +295,9 @@ fn main() -> Result<()> {
         }
     }
     let measurement_seconds = started.elapsed().as_secs_f64();
+    if std::env::var_os("CS16_TRAINING_ACCEPTANCE").is_some() {
+        training_probe::run(&mut trace, &mut reader)?;
+    }
     let mut telemetry_images = Vec::new();
     if timing_matrix || control_repeats.is_some() {
         let width = usize::try_from(number(&ready, "width")?)?;

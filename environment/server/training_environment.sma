@@ -1,9 +1,16 @@
-// M-1.4.4 migration baseline: legacy protocol and behavior, not the final v2 contract.
-// Keep aim_hall.sma as the unchanged comparison implementation.
-#include "training/types.inc"
-#include "training/hooks.inc"
-#include "training/transport_input.inc"
-#include "training/control.inc"
-#include "training/aim_hall.inc"
-#include "training/transport_output.inc"
-#include "training/diagnostics.inc"
+// Opt-in v2 coordinator. aim_hall.sma remains the untouched legacy comparison path.
+#include <amxmodx>
+#include <fakemeta>
+#include <cstrike>
+#include <hamsandwich>
+#include <sockets>
+#include <xs>
+#include "training/contract_types.inc"
+#include "training/command_parse.inc"
+#include "training/episode.inc"
+#include "training/exercise_counters.inc"
+#include "training/telemetry.inc"
+#include "training/engine.inc"
+#include "training/composition.inc"
+#include "training/transport.inc"
+#include "training/diagnostics_v2.inc"
