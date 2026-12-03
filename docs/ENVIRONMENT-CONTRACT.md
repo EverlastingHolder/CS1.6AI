@@ -381,3 +381,7 @@ BGRA8 1280×720 = 7,372,800 B = 7.03125 MiB. 1/2/3/8 buffers = 7.03/14.06/21.09/
 - AMD HIP async execution: https://rocm.docs.amd.com/projects/HIP/en/docs-7.17.0/how-to/hip_runtime_api/asynchronous.html ; D3D12 fence enum в 7.14: https://rocm.docs.amd.com/projects/HIP/en/docs-7.14.0/doxygen/html/group___global_defs.html — streams/events и потенциальное overlap; наличие API/enum не подтверждает работоспособность конкретного SDK 7.14.1 на Windows RX7700XT.
 
 Заключение: предпочтителен E — асинхронная по контрактам модульная среда с ограниченными ресурсами и наращиваемым pipeline. B — минимальная стартовая конфигурация, не окончательная архитектура. Не утверждённые решения: физические workers/runtime, interface transport, lease/release wire format, polling/intent deadlines, slot count, ML stack and algorithm. Production код не изменён, новых замеров нет, Luna недоступна. Требуется пользовательское согласование направления, затем M−1.5.3 детальный контракт и сравнительные прототипы в рамках утверждённого плана.
+
+### Закрытие M−1.5.2 (D-014)
+
+03.12.2026 пользователь согласовал направление E и переход к M−1.5.3. Исследовательские выводы выше сохранены как история сравнения. Актуальный детальный проект — [ENVIRONMENT-ARCHITECTURE.md](ENVIRONMENT-ARCHITECTURE.md). Физические параметры, runtime и реализация не утверждены.
