@@ -289,15 +289,35 @@ def server_results(path, pairs, hz, ms):
     }
 
 
+def server_v2_results(path):
+    with path.open(encoding="utf-8-sig") as stream:
+        rows = list(csv.DictReader(stream))
+    events = Counter(row["event"] for row in rows)
+    require(events["DUMP_BEGIN"] and events["SAMPLE_PARSED"], "incomplete v2 server trace")
+    frame_times = [
+        float(row["get_gametime_seconds"]) for row in rows if row["event"] == "FRAME_ENTER"
+    ]
+    return {
+        "request_join": "unavailable_v2",
+        "event_counts": dict(events),
+        "server_frame_game_ms": stats([
+            (b - a) * 1000 for a, b in zip(frame_times, frame_times[1:]) if b > a
+        ]),
+    }
+
+
 def summarize(directory):
     header, *consumer = read_jsonl(directory / "consumer.jsonl")
     pairs = list(zip(consumer, read_jsonl(directory / "receiver.jsonl"), strict=True))
     hz = header["qpc_hz"]
+    protocol = header.get("training_protocol", "legacy")
     require(hz > 0, "invalid QPC frequency")
     previous_sequence = 0
     publications = []
     ab = defaultdict(lambda: defaultdict(list))
+    selection_counts = defaultdict(Counter)
     block_index = 0
+    frame_control_samples = 0
     pending = None
 
     def ms(end, start):
@@ -310,8 +330,14 @@ def summarize(directory):
         if command == "STATE HEADRESET 1":
             block_index = 0
         if "hip" not in c:
-            if command == "STATE SAMPLE":
+            if command == "STATE SAMPLE" and phase == "timing-frame-control-sample":
+                require(protocol == "2" and c["snapshot"]["phase"] == "RUNNING",
+                        "FRAME control sample left Running")
+                frame_control_samples += 1
+            elif command == "STATE SAMPLE":
                 require(phase == "timing-delayed" and pending == index - 1, "orphaned delayed SAMPLE")
+                if protocol == "2":
+                    require(c["snapshot"]["phase"] == "RUNNING", "delayed SAMPLE block left Running")
                 if block_index > 1:
                     previous = pairs[index - 1][0]
                     ab[phase]["complete_iteration_ms"].append(ms(c["parsed"], previous["send"]))
@@ -327,6 +353,19 @@ def summarize(directory):
         publications.append(f)
         if phase not in ("timing-step", "timing-frame", "timing-delayed"):
             continue
+        # Some diagnostic builds primed each block with one copied STEP in
+        # place of STATE STEP. Keep it outside the 24-frame measurement block.
+        if (protocol == "2" and index > 0 and command == "STEP 0"
+                and pairs[index - 1][0]["command"] == "STATE HEADRESET 1"):
+            require(c["snapshot"]["phase"] == "RUNNING", "priming STEP did not start Running")
+            selection_counts[phase]["priming_step_frames"] += 1
+            continue
+        if protocol == "2":
+            if phase == "timing-step":
+                require(c["snapshot"]["phase"] == "RUNNING", "STEP block left Running")
+            else:
+                require(c["snapshot"] is None and r["sample"] == [0, 0],
+                        "FRAME unexpectedly sampled state")
         block_index += 1
         if phase == "timing-delayed":
             require(pending is None, "missing delayed SAMPLE")
@@ -336,6 +375,14 @@ def summarize(directory):
         result = ab[phase]
         result["request_to_hip_ms"].append(ms(c["hip"][-1], c["send"]))
         result["publication_to_hip_ms"].append(ms(c["hip"][-1], c["ready"]))
+        result["request_to_publication_ms"].append(ms(c["ready"], c["send"]))
+        result["minimum_to_publication_ms"].append(ms(c["ready"], r["minimum"]))
+        result["publication_to_selection_ms"].append(ms(r["selected"], c["ready"]))
+        counts = selection_counts[phase]
+        counts["stale_candidates"] += sum(
+            candidate["ready"] < r["minimum"] for candidate in r["candidates"]
+        )
+        counts["capture_began_before_request"] += int(f["native"][0] < c["send"])
         if phase != "timing-delayed":
             result["complete_iteration_ms"].append(ms(c["hip"][-1], c["send"]))
         if phase == "timing-step":
@@ -343,17 +390,22 @@ def summarize(directory):
             result["sample_rtt_ms"].append(ms(*reversed(r["sample"])))
             result["publication_to_sample_return_ms"].append(ms(r["sample"][1], c["ready"]))
     require(pending is None and len(publications) > 1, "incomplete timing matrix")
+    require(frame_control_samples in (0, 6), "incomplete FRAME control samples")
     require(all(len(ab[phase]["request_to_hip_ms"]) == 138 for phase in
                 ("timing-step", "timing-frame", "timing-delayed")), "unexpected A/B sample counts")
     first, last = publications[0], publications[-1]
     return {
         "qpc_hz": hz,
+        "training_protocol": protocol,
+        "frame_control_samples": frame_control_samples,
         "observed_swap_fps": (last["swap"] - first["swap"]) * hz / (last["ready"] - first["ready"]),
         "phase_comparison": {case: {metric: stats(values) for metric, values in result.items()}
                              for case, result in ab.items()},
+        "selection_counts": {phase: dict(counts) for phase, counts in selection_counts.items()},
         "visual": visual_results(pairs, memoryview((directory / "telemetry-luma.bin").read_bytes()), ms),
         "client": client_results(directory / "timing-client.bin", publications, pairs, hz, ms),
-        "server": server_results(directory / "timing_server.csv", pairs, hz, ms),
+        "server": (server_v2_results(directory / "timing_server.csv") if protocol == "2"
+                   else server_results(directory / "timing_server.csv", pairs, hz, ms)),
     }
 
 

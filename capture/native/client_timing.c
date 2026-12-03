@@ -10,6 +10,7 @@
 #define CLIENT_TIMING_CAPACITY 1000000u
 #define CLIENT_TIMING_VERSION 1u
 #define CLIENT_TIMING_MAGIC "CS16CTM1"
+#define SHM_TIMING_MARKER_UNKNOWN 0x80000000u
 
 enum ClientTimingRecordFlags {
     CLIENT_RECORD_HAS_VIEW_ANGLES = 1,
@@ -95,7 +96,21 @@ enum CreateMoveRecordFlags {
     CLIENT_RECORD_CREATE_MOVE_FOREGROUND = 4,
     CLIENT_RECORD_DIRECT_MOVEMENT_VALID = 1,
     CLIENT_RECORD_DIRECT_MOVEMENT_ACTIVE = 2,
+    CLIENT_RECORD_E1_ACTIVE = 1u << 16,
+    CLIENT_RECORD_E1_COMMAND_VALID = 1u << 17,
 };
+
+/* Implemented by shm_input_client.c. Calls are made only while tracing. */
+extern DWORD ShmInputDiagnosticLastMarkerId(void);
+extern void ShmInputSetTimingCallbacks(
+    void (__cdecl *marker_callback)(LONGLONG, DWORD, BOOL, uint64_t, uint64_t,
+                                    uint32_t, uint32_t),
+    void (__cdecl *session_callback)(LONGLONG, uint64_t));
+static void __cdecl client_timing_record_shm_session(LONGLONG qpc, uint64_t session);
+static void __cdecl client_timing_record_shm_marker(LONGLONG qpc, DWORD marker_id,
+                                                      BOOL known, uint64_t generation,
+                                                      uint64_t seq, uint32_t ack_flags,
+                                                      uint32_t mask);
 
 typedef struct ClientTimingState {
     HANDLE file;
@@ -115,6 +130,7 @@ typedef struct ClientTimingState {
     BOOL create_move_enabled;
     BOOL direct_movement_enabled;
     BOOL shm_requested;
+    BOOL m15_markers_enabled;
     CalcRefdefFn original_refdef;
     ProcessPlayerStateFn original_process_state;
     TransferLocalOverridesFn original_transfer;
@@ -123,6 +139,33 @@ typedef struct ClientTimingState {
 } ClientTimingState;
 
 static ClientTimingState g_client_timing = {0};
+#if defined(_MSC_VER)
+static __declspec(thread) DWORD g_e1_command_sequence;
+#else
+static __thread DWORD g_e1_command_sequence;
+#endif
+
+static void store_u32_payload(float *slot, uint32_t value)
+{
+    memcpy(slot, &value, sizeof(value));
+}
+
+static void copy_create_move_payload(UserCmdPrefix *command, int active,
+                                     float angles[3], float movement[3],
+                                     DWORD *flags, DWORD *movement_flags)
+{
+    if (active) *flags |= CLIENT_RECORD_CREATE_MOVE_ACTIVE;
+    if (command == NULL) return;
+    angles[0] = command->viewangles[0];
+    angles[1] = command->viewangles[1];
+    *flags |= CLIENT_RECORD_CREATE_MOVE_VALID_ANGLES;
+    movement[0] = command->forwardmove;
+    movement[1] = command->sidemove;
+    movement[2] = command->upmove;
+    *movement_flags |= CLIENT_RECORD_DIRECT_MOVEMENT_VALID;
+    *movement_flags |= (DWORD)command->buttons << 8;
+    if (active) *movement_flags |= CLIENT_RECORD_DIRECT_MOVEMENT_ACTIVE;
+}
 
 static LONGLONG qpc_now(void)
 {
@@ -170,11 +213,7 @@ static void record_event(DWORD event, LONGLONG started, LONGLONG ended,
     record->flags = flags;
     record->qpc_start = started;
     record->qpc_end = ended;
-    if (angles != NULL) {
-        record->view_angles[0] = angles[0];
-        record->view_angles[1] = angles[1];
-        record->view_angles[2] = angles[2];
-    }
+    if (angles != NULL) memcpy(record->view_angles, angles, sizeof(record->view_angles));
     MemoryBarrier();
     InterlockedExchange(&record->committed, 1);
     try_publish_records(ticket);
@@ -261,6 +300,9 @@ static void __cdecl hooked_create_move(float frametime, UserCmdPrefix *command, 
     DWORD movement_flags = 0;
     HWND foreground;
     DWORD foreground_process = 0;
+    DWORD e1_command_sequence = 0;
+    DWORD e1_entry_marker = 0;
+    DWORD e1_exit_marker = 0;
 
     if (InterlockedCompareExchange(&g_client_timing.flushed, 0, 0) != 0) {
         if (g_client_timing.original_create_move != NULL)
@@ -268,23 +310,51 @@ static void __cdecl hooked_create_move(float frametime, UserCmdPrefix *command, 
         return;
     }
     started = qpc_now();
+    if (g_client_timing.m15_markers_enabled) {
+        float edge[3];
+        e1_command_sequence = ++g_e1_command_sequence;
+        e1_entry_marker = ShmInputDiagnosticLastMarkerId();
+        store_u32_payload(&edge[0], e1_entry_marker);
+        edge[1] = 0.0f;
+        edge[2] = 0.0f;
+        record_event(CLIENT_EVENT_E1_BEGIN, started, started, e1_command_sequence, edge);
+    }
     if (g_client_timing.original_create_move != NULL)
         g_client_timing.original_create_move(frametime, command, active);
     ended = qpc_now();
+
+    if (g_client_timing.m15_markers_enabled) {
+        float edge[3] = {0.0f, 0.0f, 0.0f};
+        float state[3] = {0.0f, 0.0f, 0.0f};
+        DWORD button_flags = 0;
+        e1_exit_marker = ShmInputDiagnosticLastMarkerId();
+        if (command != NULL) {
+            edge[1] = command->viewangles[0];
+            edge[2] = command->viewangles[1];
+            state[0] = command->forwardmove;
+            state[1] = command->sidemove;
+            state[2] = command->upmove;
+            button_flags |= command->buttons;
+            button_flags |= CLIENT_RECORD_E1_COMMAND_VALID;
+        }
+        if (active) button_flags |= CLIENT_RECORD_E1_ACTIVE;
+        copy_create_move_payload(command, active, values, movement,
+                                 &flags, &movement_flags);
+        store_u32_payload(&edge[0], e1_exit_marker);
+        record_event(CLIENT_EVENT_E1_END, ended, ended, e1_command_sequence, edge);
+        record_event(CLIENT_EVENT_E1_STATE, ended, ended, e1_command_sequence, state);
+        {
+            float button_payload[3] = {0.0f, 0.0f, 0.0f};
+            store_u32_payload(&button_payload[0], e1_command_sequence);
+            record_event(CLIENT_EVENT_E1_BUTTONS, ended, ended, button_flags,
+                         button_payload);
+        }
+    }
     if (g_client_timing.shm_requested) ShmInputPoll();
 
-    if (active) flags |= CLIENT_RECORD_CREATE_MOVE_ACTIVE;
-    if (command != NULL) {
-        values[0] = command->viewangles[0];
-        values[1] = command->viewangles[1];
-        flags |= CLIENT_RECORD_CREATE_MOVE_VALID_ANGLES;
-        movement[0] = command->forwardmove;
-        movement[1] = command->sidemove;
-        movement[2] = command->upmove;
-        movement_flags |= CLIENT_RECORD_DIRECT_MOVEMENT_VALID;
-        movement_flags |= (DWORD)command->buttons << 8;
-    }
-    if (active) movement_flags |= CLIENT_RECORD_DIRECT_MOVEMENT_ACTIVE;
+    if (!g_client_timing.m15_markers_enabled)
+        copy_create_move_payload(command, active, values, movement,
+                                 &flags, &movement_flags);
     foreground = GetForegroundWindow();
     if (foreground != NULL) GetWindowThreadProcessId(foreground, &foreground_process);
     if (foreground_process == GetCurrentProcessId())
@@ -338,6 +408,8 @@ void ClientTimingInitialize(void)
     WCHAR create_move[8];
     DWORD direct_movement_length;
     WCHAR direct_movement[8];
+    DWORD m15_markers_length;
+    WCHAR m15_markers[8];
 
     if (InterlockedCompareExchange(&g_client_timing.initialized, 1, 0) != 0) return;
     g_client_timing.shm_requested =
@@ -416,6 +488,16 @@ void ClientTimingInitialize(void)
         (direct_movement[0] == L'1' || direct_movement[0] == L'y' || direct_movement[0] == L'Y');
     if (g_client_timing.direct_movement_enabled)
         g_client_timing.header->flags |= CLIENT_TIMING_FLAG_DIRECT_MOVEMENT_ENABLED;
+    m15_markers_length = GetEnvironmentVariableW(
+        L"CS16_CAPTURE_M15_MARKERS", m15_markers, ARRAYSIZE(m15_markers));
+    g_client_timing.m15_markers_enabled = g_client_timing.shm_requested &&
+        m15_markers_length == 1 && m15_markers[0] == L'1';
+    if (g_client_timing.m15_markers_enabled)
+        g_client_timing.header->flags |= CLIENT_TIMING_FLAG_M15_MARKERS_ENABLED;
+    ShmInputSetTimingCallbacks(g_client_timing.m15_markers_enabled ?
+                                   client_timing_record_shm_marker : NULL,
+                               g_client_timing.m15_markers_enabled ?
+                                   client_timing_record_shm_session : NULL);
     InterlockedExchange(&g_client_timing.initialized, 2);
 }
 
@@ -478,6 +560,37 @@ void ClientTimingRecordShmFallback(DWORD reason, LONGLONG qpc)
         break;
     }
     record_event(CLIENT_EVENT_SHM_POLL_FALLBACK, qpc, qpc, reason, NULL);
+}
+
+static void __cdecl client_timing_record_shm_session(LONGLONG qpc, uint64_t session)
+{
+    float payload[3] = {0.0f, 0.0f, 0.0f};
+    if (!g_client_timing.m15_markers_enabled) return;
+    store_u32_payload(&payload[0], (uint32_t)session);
+    store_u32_payload(&payload[1], (uint32_t)(session >> 32));
+    record_event(CLIENT_EVENT_SHM_SESSION, qpc, qpc, 0, payload);
+}
+
+static void __cdecl client_timing_record_shm_marker(LONGLONG qpc, DWORD marker_id,
+                                                      BOOL known, uint64_t generation,
+                                                      uint64_t seq, uint32_t ack_flags,
+                                                      uint32_t mask)
+{
+    float key[3] = {0.0f, 0.0f, 0.0f};
+    float meta[3] = {0.0f, 0.0f, 0.0f};
+    if (!g_client_timing.m15_markers_enabled) return;
+    if (known) {
+        store_u32_payload(&key[0], (uint32_t)seq);
+        store_u32_payload(&key[1], (uint32_t)(seq >> 32));
+        store_u32_payload(&key[2], (uint32_t)generation);
+        store_u32_payload(&meta[0], (uint32_t)(generation >> 32));
+        store_u32_payload(&meta[1], mask);
+    } else {
+        ack_flags = SHM_TIMING_MARKER_UNKNOWN;
+    }
+    store_u32_payload(&meta[2], marker_id);
+    record_event(CLIENT_EVENT_SHM_MARKER_KEY, qpc, qpc, marker_id, key);
+    record_event(CLIENT_EVENT_SHM_MARKER_META, qpc, qpc, ack_flags, meta);
 }
 
 BOOL ClientTimingEnabled(void)

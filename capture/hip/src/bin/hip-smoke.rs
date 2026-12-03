@@ -3,6 +3,8 @@
 mod control_probe;
 #[path = "hip-smoke/training_probe.rs"]
 mod training_probe;
+#[path = "hip-smoke/terminal_timing.rs"]
+mod terminal_timing;
 use anyhow::{Context, Result, ensure};
 use capture_hip::ImportedFrame;
 use cubecl_hip_sys::{hipSetDevice, hipMalloc, hipFree, hipMemcpy, hipMemcpyKind_hipMemcpyDeviceToHost};
@@ -118,27 +120,53 @@ impl TimingProbe<'_> {
         Ok(())
     }
 
-    fn frame(&mut self, command: &str) -> Result<()> {
+    fn frame(&mut self, command: &str) -> Result<Value> {
         let reply = self.trace.request(self.reader, command)?;
         let sequence = number(&reply, "hip_sequence")?;
         ensure!(sequence > *self.last_sequence && reply["frame_bytes"] == 0,
             "invalid frame in timing matrix");
+        unsafe { self.trace.copy(self.imported, self.destination.0, self.bytes)?; }
         *self.last_sequence = sequence;
-        unsafe { self.trace.copy(self.imported, self.destination.0, self.bytes) }
+        Ok(reply)
+    }
+
+    fn guard_running(&self, reply: &Value, expected: Option<&Value>) -> Result<Value> {
+        let snapshot = reply.get("snapshot").context("v2 timing reply lacks SNAP")?;
+        ensure!(snapshot["phase"] == "RUNNING", "timing phase left Running: {reply}");
+        let episode = snapshot["episode_id"].clone();
+        ensure!(episode.as_i64().is_some_and(|id| id > 0), "invalid timing episode: {reply}");
+        if let Some(expected) = expected {
+            ensure!(episode == *expected, "timing episode changed: {reply}");
+        }
+        Ok(episode)
     }
 
     fn run(&mut self, images: &mut Vec<u8>) -> Result<()> {
+        let v2 = std::env::var("CS16_TRAINING_PROTOCOL").ok().as_deref() == Some("2");
         let modes = ["timing-step", "timing-frame", "timing-delayed"];
         for round in 0..6 {
             for phase in modes.into_iter().cycle().skip(round % modes.len()).take(modes.len()) {
                 self.trace.phase = phase;
                 self.reset()?;
-                self.trace.request(self.reader, "STATE STEP 0")?;
+                let initial = self.trace.request(self.reader, "STATE STEP 0")?;
+                let episode = if v2 { self.guard_running(&initial, None)? } else { Value::Null };
                 for _ in 0..24 {
-                    self.frame(if phase == "timing-step" { "STEP 0" } else { "FRAME" })?;
-                    if phase == "timing-delayed" {
-                        self.trace.request(self.reader, "STATE SAMPLE")?;
+                    let frame = self.frame(if phase == "timing-step" { "STEP 0" } else { "FRAME" })?;
+                    if v2 && phase == "timing-step" {
+                        self.guard_running(&frame, Some(&episode))?;
                     }
+                    if phase == "timing-delayed" {
+                        let sample = self.trace.request(self.reader, "STATE SAMPLE")?;
+                        if v2 { self.guard_running(&sample, Some(&episode))?; }
+                    }
+                }
+                if phase == "timing-frame" && v2 {
+                    self.trace.phase = "timing-frame-control-sample";
+                    let sample = self.trace.request(self.reader, "STATE SAMPLE")?;
+                    self.guard_running(&sample, Some(&episode))?;
+                    let row = self.trace.rows.last_mut().context("missing frame control sample trace")?;
+                    row["metric"] = serde_json::json!(false);
+                    row["control_sample"] = serde_json::json!(true);
                 }
             }
         }
@@ -227,6 +255,7 @@ fn main() -> Result<()> {
     let profile_path=std::env::var_os("CS16_CAPTURE_PROFILE").map(std::path::PathBuf::from);
     let telemetry_pixels = std::env::var_os("CS16_CAPTURE_TELEMETRY_PIXELS").is_some();
     let timing_matrix = std::env::var_os("CS16_CAPTURE_TIMING_MATRIX").is_some();
+    let terminal_timing = std::env::var_os("CS16_CAPTURE_TERMINAL_TIMING").is_some();
     let control_repeats = match std::env::var("CS16_CAPTURE_CONTROL_MATRIX") {
         Ok(value) => {
             let repeats: usize = value.parse().context("invalid control trial count")?;
@@ -245,6 +274,10 @@ fn main() -> Result<()> {
         "control matrix requires profiling and its own pixel checks");
     ensure!(!timing_matrix || (profile_path.is_some() && !telemetry_pixels && !verify),
         "timing matrix requires profiling and its own pixel checks");
+    ensure!(!terminal_timing || (profile_path.is_some() && !timing_matrix && control_repeats == Some(1)
+        && std::env::var("CS16_TRAINING_PROTOCOL").ok().as_deref() == Some("2")
+        && std::env::var_os("CS16_CAPTURE_SHM_SESSION").is_some()),
+        "terminal timing requires v2 SHM control profiling with one repeat");
     let mut trace=Trace { rows: Vec::new(), enabled: profile_path.is_some(), phase: "performance" };
     let ready=read(&mut reader)?;
     ensure!(ready["ready"]==true && ready["format"]=="BGRA8","invalid ready response");
@@ -309,6 +342,9 @@ fn main() -> Result<()> {
             control_probe::run(&mut probe, repeats, &mut telemetry_images)?;
         } else {
             probe.run(&mut telemetry_images)?;
+        }
+        if terminal_timing {
+            terminal_timing::run(&mut probe)?;
         }
     } else if trace.enabled {
         // Keep command changes out of the throughput scenario.

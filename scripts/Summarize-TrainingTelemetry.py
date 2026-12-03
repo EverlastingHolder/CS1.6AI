@@ -22,6 +22,77 @@ def read_rows(path):
         return [json.loads(line) for line in stream if line.strip()]
 
 
+def terminal_timing(directory, pairs, ms):
+    with (directory / "shm-input.json").open(encoding="utf-8-sig") as file:
+        shm = json.load(file)
+    ack = {(a["generation"], a["seq"]): a for a in shm["acks"] if a["flags"] == 1}
+    episodes = defaultdict(list)
+    for i, (c, r) in enumerate(pairs):
+        snap = c.get("snapshot")
+        if c["phase"].startswith("e4-") and snap:
+            episodes[(snap["session_id"], snap["episode_id"])].append((i, c, r))
+
+    observations = []
+    for episode, samples in episodes.items():
+        detection = next((index for index, (_, c, _) in enumerate(samples)
+                          if c["snapshot"]["phase"] == "TERMINAL"), None)
+        if detection is None:
+            continue
+        i, c, r = samples[detection]
+        running = [(index, p, q) for index, p, q in samples[:detection]
+                   if p["snapshot"]["phase"] == "RUNNING"]
+        assert running, "missing Running witness for Terminal"
+        prior_i, previous, previous_rx = running[-1]
+        first_rpc = r["sample"] if r["sample"][0] else r["action"]
+        prior_rpc = previous_rx["sample"] if previous_rx["sample"][0] else previous_rx["action"]
+        assert prior_rpc[0] > 0 and first_rpc[0] <= first_rpc[1] <= c["received"]
+        assert first_rpc[0] > 0 and c["sequence"] is None
+        # A previous Running snapshot was observed during its RPC. Its RPC start
+        # is a conservative lower endpoint, not the time of the server transition.
+        upper = first_rpc[1]
+        assert prior_rpc[0] <= upper
+        row = {
+            "phase": c["phase"], "episode_id": episode[1],
+            "terminal_snapshot_id": c["snapshot"]["snapshot_id"],
+            "terminal_frame": c["snapshot"]["frame_id"],
+            "terminal_elapsed_ms": c["snapshot"]["elapsed_ms"],
+            "last_running_elapsed_ms": previous["snapshot"]["elapsed_ms"],
+            "last_running_frame": previous["snapshot"]["frame_id"],
+            "running_rpc_start_to_terminal_rpc_return_ms": ms(upper - prior_rpc[0]),
+            "running_reply_to_terminal_reply_ms": ms(c["received"] - previous["received"]),
+            "terminal_sample_rtt_ms": ms(upper - first_rpc[0]),
+            "terminal_rpc_return_to_consumer_reply_ms": ms(c["received"] - upper),
+            "terminal_had_selected_frame": bool(r["candidates"]),
+            "hip_frames_between_observations": sum(
+                item.get("hip") is not None for item, _ in pairs[prior_i + 1:i]
+            ),
+        }
+        neutral = [p for p in shm["commands"] if upper <= p["publish_qpc"] <= c["received"]]
+        assert len(neutral) <= 1 and all(p["mask"] == 0 for p in neutral)
+        if neutral:
+            p = neutral[0]
+            i = shm["commands"].index(p)
+            a = ack.get((p["generation"], p["seq"]))
+            row["neutral_seq"] = p["seq"]
+            preceding = shm["commands"][i - 1] if i else None
+            row["previous_mask"] = preceding["mask"] if preceding else None
+            if preceding and preceding["mask"]:
+                row["held_lease_release_observations"] = [{
+                    "release_ms_after_held_publish": ms(release["apply_qpc"] - preceding["publish_qpc"]),
+                    "before_terminal_detection": release["apply_qpc"] <= upper,
+                } for release in shm["acks"]
+                    if release["flags"] == 2 and release["apply_qpc"] > 0
+                    and release["generation"] == preceding["generation"] and release["seq"] == preceding["seq"]]
+            row["terminal_rpc_return_to_neutral_publish_ms"] = ms(p["publish_qpc"] - upper)
+            row["neutral_publish_to_applied_ms"] = None
+            if a:
+                assert a["mask"] == 0 and a["publish_qpc"] == p["publish_qpc"] <= a["read_qpc"] <= a["apply_qpc"]
+                row["neutral_publish_to_applied_ms"] = ms(a["apply_qpc"] - p["publish_qpc"])
+        observations.append(row)
+    assert observations, "terminal experiment has no complete episode"
+    return observations
+
+
 def summarize(directory):
     header, *consumer = read_rows(directory / "consumer.jsonl")
     receiver = read_rows(directory / "receiver.jsonl")
@@ -83,6 +154,8 @@ def summarize(directory):
               "latency": {name: distribution(values) for name, values in latencies.items()},
               "terminal_overshoot_ms": distribution([s["elapsed_ms"] - 3200 for s in terminal.values()]),
               "state_samples": len(states)}
+    if any(c["phase"].startswith("e4-") for c in commands):
+        result["terminal_timing"] = terminal_timing(directory, list(zip(commands, receiver, strict=True)), ms)
     path = directory / "server-load.json"
     if path.exists():
         result["server_load"] = json.loads(path.read_text(encoding="utf-8-sig"))

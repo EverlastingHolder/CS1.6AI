@@ -15,6 +15,12 @@
 #define CS16_BUTTON_ID_BASE 22000
 #define CS16_WATCHDOG_MS 180u
 
+typedef void (__cdecl *ShmTimingMarkerCallback)(LONGLONG qpc, DWORD marker_id,
+                                                BOOL known, uint64_t generation,
+                                                uint64_t seq, uint32_t ack_flags,
+                                                uint32_t mask);
+typedef void (__cdecl *ShmTimingSessionCallback)(LONGLONG qpc, uint64_t session);
+
 typedef int (__cdecl *ClientCmdFn)(char *command);
 typedef int (__cdecl *AddCommandFn)(char *name, void (__cdecl *callback)(void));
 
@@ -48,9 +54,20 @@ typedef struct ShmInputState {
     char poll_name[40];
     int64_t poll_queued_qpc;
     BOOL queue_poll_disabled;
+    BOOL diagnostic_markers;
+    volatile LONG diagnostic_marker_id;
+    volatile LONG diagnostic_snapshot_valid;
+    DWORD diagnostic_snapshot_owner;
+    uint64_t diagnostic_snapshot_generation;
+    uint64_t diagnostic_snapshot_seq;
+    uint32_t diagnostic_snapshot_flags;
+    uint32_t diagnostic_snapshot_mask;
 } ShmInputState;
 
 static ShmInputState g_shm = {0};
+/* Initialization can retry before the writer creates the mailbox. */
+static ShmTimingMarkerCallback g_timing_marker_callback;
+static ShmTimingSessionCallback g_timing_session_callback;
 static const char *const g_button_names[CS16_INPUT_BITS] = {
     "left", "right", "lookup", "lookdown", "forward", "back",
     "moveleft", "moveright", "jump", "duck"
@@ -61,6 +78,18 @@ static int64_t qpc_now(void)
     LARGE_INTEGER value;
     QueryPerformanceCounter(&value);
     return value.QuadPart;
+}
+
+DWORD ShmInputDiagnosticLastMarkerId(void)
+{
+    return (DWORD)InterlockedCompareExchange(&g_shm.diagnostic_marker_id, 0, 0);
+}
+
+void ShmInputSetTimingCallbacks(ShmTimingMarkerCallback marker_callback,
+                                ShmTimingSessionCallback session_callback)
+{
+    g_timing_marker_callback = marker_callback;
+    g_timing_session_callback = session_callback;
 }
 
 static BOOL is_hex_session(const WCHAR *text, uint64_t *value)
@@ -135,7 +164,22 @@ static void queue_key_changes(uint32_t desired)
 
 static void __cdecl marker_callback(void)
 {
-    InterlockedExchange64(&g_shm.marker_apply_qpc, qpc_now());
+    int64_t now = qpc_now();
+    InterlockedExchange64(&g_shm.marker_apply_qpc, now);
+    if (g_shm.diagnostic_markers) {
+        DWORD marker_id = (DWORD)InterlockedIncrement(&g_shm.diagnostic_marker_id);
+        BOOL known;
+        if (marker_id == 0)
+            marker_id = (DWORD)InterlockedIncrement(&g_shm.diagnostic_marker_id);
+        known = InterlockedCompareExchange(&g_shm.diagnostic_snapshot_valid, 0, 0) != 0 &&
+                g_shm.diagnostic_snapshot_owner == GetCurrentThreadId();
+        g_timing_marker_callback(now, marker_id, known,
+            known ? g_shm.diagnostic_snapshot_generation : 0,
+            known ? g_shm.diagnostic_snapshot_seq : 0,
+            known ? g_shm.diagnostic_snapshot_flags : 0,
+            known ? g_shm.diagnostic_snapshot_mask : 0);
+        InterlockedExchange(&g_shm.diagnostic_snapshot_valid, 0);
+    }
     InterlockedExchange(&g_shm.marker_seen, 1);
 }
 
@@ -247,6 +291,8 @@ BOOL ShmInputInitialize(void)
     g_shm.mutex = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, mutex_name);
     if (g_shm.mutex == NULL) goto fail;
     g_shm.session = session;
+    g_shm.diagnostic_markers =
+        g_timing_marker_callback != NULL && g_timing_session_callback != NULL;
     g_shm.generation = g_shm.header->generation;
     QueryPerformanceFrequency((LARGE_INTEGER *)&g_shm.qpc_frequency);
     _snprintf(g_shm.marker_name, sizeof(g_shm.marker_name), "cs16_ack_%016llx",
@@ -269,6 +315,8 @@ BOOL ShmInputInitialize(void)
     if (!poll_registered)
         use_callback_poll(SHM_POLL_REGISTRATION_FAILED, qpc_now());
     InterlockedExchange(&g_shm.enabled, 1);
+    if (g_shm.diagnostic_markers)
+        g_timing_session_callback(qpc_now(), g_shm.session);
     return TRUE;
 
 fail:
@@ -394,6 +442,17 @@ static void poll_mailbox(int64_t now)
     ReleaseMutex(g_shm.mutex);
 
     queue_key_changes(desired);
+    if (g_shm.diagnostic_markers) {
+        InterlockedExchange(&g_shm.diagnostic_snapshot_valid, 0);
+        g_shm.diagnostic_snapshot_owner = GetCurrentThreadId();
+        g_shm.diagnostic_snapshot_generation = g_shm.pending_generation;
+        g_shm.diagnostic_snapshot_seq = g_shm.pending_seq;
+        g_shm.diagnostic_snapshot_flags = g_shm.pending_flags;
+        g_shm.diagnostic_snapshot_mask = g_shm.pending_mask;
+        MemoryBarrier();
+        InterlockedExchange(&g_shm.diagnostic_snapshot_valid,
+                            g_shm.pending_seq != 0 ? 1 : 0);
+    }
     char marker[64];
     _snprintf(marker, sizeof(marker), "%s\n", g_shm.marker_name);
     marker[sizeof(marker) - 1] = '\0';

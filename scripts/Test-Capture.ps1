@@ -5,6 +5,7 @@ param(
     [switch]$VerifyPixels, [string]$OutputDirectory, [string]$ProfileDirectory,
     [switch]$VerifyTelemetryPixels, [switch]$TimingMatrix,
     [switch]$ModularAimTraining,
+    [switch]$TerminalTiming,
     [switch]$TrainingAcceptance,
     [switch]$TrainingFaults,
     [ValidateSet('server','client','direct','shm')][string]$ControlMatrix,
@@ -44,6 +45,7 @@ $originalDirectMovement = $env:CS16_CAPTURE_DIRECT_MOVEMENT
 $originalShmSession = $env:CS16_CAPTURE_SHM_SESSION
 $originalEndurance = $env:CS16_CAPTURE_INPUT_ENDURANCE
 $originalTrainingProtocol = $env:CS16_TRAINING_PROTOCOL
+$originalTerminalTiming = $env:CS16_CAPTURE_TERMINAL_TIMING
 $originalTrainingAcceptance = $env:CS16_TRAINING_ACCEPTANCE
 $originalKeepGame = $env:CS16_TRAINING_KEEP_GAME
 $ownedGame = $null
@@ -63,6 +65,7 @@ try {
     $env:CS16_CAPTURE_DIRECT_MOVEMENT = $null
     $env:CS16_CAPTURE_SHM_SESSION = $null
     $env:CS16_CAPTURE_INPUT_ENDURANCE = $null
+    $env:CS16_CAPTURE_TERMINAL_TIMING = $null
     $env:CS16_TRAINING_PROTOCOL = if ($ModularAimTraining) { '2' } else { $null }
     $env:CS16_TRAINING_ACCEPTANCE = if ($TrainingAcceptance) { '1' } else { $null }
     $env:CS16_TRAINING_KEEP_GAME = if ($TrainingFaults) { '1' } else { $null }
@@ -73,6 +76,9 @@ try {
         throw '-TrainingAcceptance requires a fresh -ProfileDirectory.'
     }
     if ($ControlMatrix -and $TimingMatrix) { throw 'Select one diagnostic matrix.' }
+    if ($TerminalTiming -and (-not $ModularAimTraining -or $ControlMatrix -ne 'shm' -or $ControlRepeats -ne 1)) {
+        throw '-TerminalTiming requires -ModularAimTraining -ControlMatrix shm -ControlRepeats 1.'
+    }
     $usesTiming = $TimingMatrix -or [bool]$ControlMatrix
     if ($TimingMatrix -and (-not $ProfileDirectory -or $VerifyTelemetryPixels)) {
         throw 'Timing matrix requires -ProfileDirectory and collects its own telemetry pixels.'
@@ -101,6 +107,7 @@ try {
         $env:CS16_CAPTURE_CONTROL_MATRIX = "$ControlRepeats"
         $env:CS16_CAPTURE_CLIENT_TIMING_CREATEMOVE = '1'
     }
+    if ($TerminalTiming) { $env:CS16_CAPTURE_TERMINAL_TIMING = '1' }
     if ($PSBoundParameters.ContainsKey('DiagnosticFps')) { $env:CS16_CAPTURE_DIAGNOSTIC_FPS = "$DiagnosticFps" }
     if ($VerifyTelemetryPixels -and -not $ProfileDirectory) { throw 'Telemetry pixel checks require -ProfileDirectory.' }
     if ($ProfileDirectory) {
@@ -256,6 +263,7 @@ try {
     $env:CS16_CAPTURE_SHM_SESSION = $originalShmSession
     $env:CS16_CAPTURE_INPUT_ENDURANCE = $originalEndurance
     $env:CS16_TRAINING_PROTOCOL = $originalTrainingProtocol
+    $env:CS16_CAPTURE_TERMINAL_TIMING = $originalTerminalTiming
     $env:CS16_TRAINING_ACCEPTANCE = $originalTrainingAcceptance
     $env:CS16_TRAINING_KEEP_GAME = $originalKeepGame
     if ($ownedGame) {
