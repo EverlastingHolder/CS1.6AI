@@ -1,6 +1,6 @@
 # Архитектура асинхронной среды V2
 
-Статус: проект M−1.5.3, итерация 3 — жизненный цикл. Начат 03.12.2026, дополнен 13.12.2026.
+Статус: проект M−1.5.3, итерация 4 — GPU Pipeline и владение ресурсами. Начат 03.12.2026, дополнен 13.12.2026.
 D-014 утверждает направление E (модульная bounded async среда с регулируемой глубиной pipeline), не конкретную физическую топологию и не разрешение на production-реализацию. Исследования и альтернативы: [ENVIRONMENT-CONTRACT.md](ENVIRONMENT-CONTRACT.md). Сохраняются [D-007–D-014](DECISIONS.md), [серверный контракт v2](ENVIRONMENT-TELEMETRY.md) и [действующий GPU-транспорт](CAPTURE.md). База исследований c5e8492606353f0be654a68662f371ecf91b8b86. Ниже предлагаемые семантические контракты; Rust-псевдотипы иллюстративны, не код и не wire ABI.
 
 ## 1. Назначение и границы
@@ -492,3 +492,130 @@ Unit/model tests with deterministic clock and injected interleavings before live
 ### 11.10. Статус и открытые решения
 
 Предложены local FSM, explicit STOP requiring RESET, мягкий intent expiry, reset neutral/drain/server barriers, terminal evidence, recovery whitelist и graceful/unclean shutdown. Не зафиксированы окончательные wire result types, slot retirement/release proof, Windows interop teardown guarantee, numeric budgets и physical runtime acceptance. GPU ownership protocol — итерация 4; затем independent architecture review, implementation plan/acceptance. Production код не изменён; сборок, новых игровых измерений и Luna review здесь нет.
+
+
+## 12. GPU Pipeline и владение ресурсами — итерация 4 (13.12.2026)
+
+Проект для согласования, основание D-014, §2–11 и код f5bfdad57cfb0bb5c9aaab27b20b357264ca4cd9. Существующий контракт CAPTURE.md остаётся действующим до реализации и сравнительной приёмки. Не выбирать ML backend, не менять разрешение/формат/обрезку, не вводить CPU pixel transfer. Цель: масштабируемая семантика владения, сначала минимальное изменение транспорта; физическое перекрытие только по результатам измерений.
+
+### 12.1. Аудит ограничений текущей реализации
+
+| Участок | Текущее владение / ограничения |
+| --- | --- |
+| Native OpenGL → D3D11 keyed texture | Один shared source; producer/consumer keys 0/1; при занятости публикация пропускается. Не произвольный latest overwrite. |
+| D3D11 → D3D12 intermediate | backbuffer_source.rs:577–634: один intermediate, D3D12 queue Signal → D3D11 Wait перед reuse; CopyResource → D3D11 Signal → D3D12 Wait. Не дублировать/удалять эти зависимости. |
+| D3D12 preprocess → packed BGRA8 | gpu_preprocess.rs:123–142,492–537,623–782: один output, allocator/list, descriptors и fence; очередная запись требует завершения предыдущих зависимостей. |
+| Export → HIP | capture/hip/src/lib.rs: import committed D3D12 resource (type 5, dedicated flag), один mapping на сессию; synchronous D2D copy + hipDeviceSynchronize. Producer fence подтверждает запись, но не чтение HIP. Сейчас reuse основан на последовательности запросов consumer. |
+| Cleanup | ImportedFrame::release: hipFree(mapped pointer), затем hipDestroyExternalMemory. GpuPreprocessor::Drop ждёт fence, закрывает handle. Обычный Drop не является cancellation protocol. |
+
+Выявлен отдельный риск в gpu_preprocess.rs:816–834: GetCompletedValue сравнивается с pending_fence_value; при device removal UINT64_MAX сигнализирует ошибку, а не успешную работу. Также event wake сам по себе не доказывает normal completion. Проверять device loss до grant/reuse и после wait, не сбрасывать pending proof при failure. Это статическое замечание, не воспроизведённый отказ. Microsoft требует завершения всех command lists перед Reset allocator; дополнительные output buffers сами по себе не позволяют одновременно переиспользовать allocator/descriptors/intermediate. Не создавать queue cycles D3D11↔D3D12. Сохранить существующий interop и проверку HRESULT (включая специальные положительные коды keyed mutex).
+
+### 12.2. Три независимых пула
+
+```mermaid
+flowchart LR
+    N["Native keyed texture x1"] --> I["D3D11/D3D12 intermediate x1"]
+    I --> P["Preprocess / producer fence"]
+    P --> E["Export pool E (initial 1)"]
+    E -->|"FrameLease + D2D"| H["Consumer HIP pool H (initial 1)"]
+    H --> K["Future compute / inference"]
+    K -.->|"local completion"| H
+    H -.->|"copy completed → release"| E
+```
+
+Source/intermediate принадлежат capture owner; export slots принадлежат receiver; HIP destination buffers принадлежат consumer. Три глубины не обязаны быть равны. Shared export никогда не является storage для истории обучения. FrameLease защищает именно export, а локальное право использования HIP destination защищает его от overwrite во время downstream GPU read. Одна ObservationMeta может сопровождать локальную копию после release export, но это не продлевает права на исходный shared buffer.
+
+| Конфигурация | E | H | Что перекрывается / зачем |
+| --- | ---: | ---: | --- |
+| G0 baseline | 1 | 1 | Существующий synchronous D2D + device sync, implicit next-frame ownership; контроль |
+| G1 | 1 | 1 | Explicit grant/release, независимый control; тот же GPU путь |
+| G2 | 1 | 2 | Один HIP destination занят compute, второй принимает новый кадр; export release сразу после доказанного D2D completion |
+| G3 | 1 | 3 | Дополнительный локальный slot для jitter/preparation; проверить полезность и возраст наблюдения |
+| G4 | 2 (затем 3 только при необходимости) | 2–3 | Producer может подготовить следующий export, пока предыдущий читает HIP; требует multiple committed resources/imports и slot-specific ownership |
+| G5 | несколько | несколько | Несколько D3D command submissions / allocator+descriptor+intermediate contexts, cross-API GPU-side synchronization | 
+
+G5 отдельное направление, не реализация M−1.5 по умолчанию. G4 тоже не обязательное условие. Рекомендация G1 как baseline реализации, G2 как первый эксперимент overlap, G3/G4 только если доказан bottleneck G2. Начальный export depth=1 уже даёт перекрытие D3D preprocessing с работой consumer над собственной копией. Для реального overlap нужна проверка HIP streams/events и драйвера; device-wide synchronize может сериализовать compute. Даже при нескольких очередях shared GPU не гарантирует физическую одновременность.
+
+### 12.3. Export descriptor, lease и состояние слота
+
+ExportPool создаётся на bootstrap RunId, фиксированные geometry, format, payload_bytes, actual_allocation_bytes, physical adapter identity, handle type. Descriptor содержит resource_id/slot_id, producer PID/handle, pool identity, frame bytes и allocation size; handle только для DuplicateHandle/import, не dereference raw pointer в другом процессе. Проверить совпадение физического адаптера, а не только ordinal 0: на Windows использовать доказуемый DXGI/HIP identity match или fail closed; конкретный SDK API проверить. Импорт всех согласованных slots один раз на run; изменение depth через согласованное закрытие/imported pool recreation с новым RunId, не динамическая замена ресурсов под существующим lease.
+
+FrameLeaseKey = RunId + slot_id + slot_generation + ObservationId; provenance Scope хранится дополнительно. slot_generation увеличивается при каждом резервировании slot под новую запись, не при release; overflow запрещён. Lease key никогда не повторяется в RunId. Fence value — отдельный counter, не slot_generation. Producer QPC и consumer completion QPC имеют свой смысл, не GPU timeline ticks.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Free
+    Free --> Writing: reserve + new generation
+    Writing --> Ready: verified producer completion
+    Ready --> Granted: grant committed before send
+    Granted --> Free: matching completed release
+    Ready --> Free: discard before grant
+    Writing --> Free: cancelled + proven GPU completion
+    Writing --> Retired: completion unknown / device fault
+    Ready --> Retired: resource fault
+    Granted --> Retired: disconnect / release deadline
+    Retired --> Free: late valid release + healthy pool
+    Retired --> [*]: verified teardown
+```
+
+Retired означает quarantine, не обычное drop/free. Для initial implementation recovery Retired → Free допускается только при доказанном completion, здоровом ресурсе, текущем RunId, согласованном drain и explicit coordinator authorization; при device loss/unknown write outcome только verified teardown. Retired capacity остаётся занятой, новый pool не создаётся для обхода лимита.
+
+Free: доказано отсутствие producer/consumer GPU access от предыдущего использования. Writing: reserve before submit, fence/pending record before ExecuteCommandLists; failure after submit is unknown, не возвращать Free по HRESULT alone. Ready: normal producer fence completed, device healthy, все необходимые resource transitions/visibility выполнены, metadata immutable. Ready не означает lease granted. Granted: право уже committed к конкретному запросу и Scope, даже если JSON ещё не ушёл в сокет. Consumer не читает до полного validated grant. Release завершает право, не обязательно уничтожает import.
+
+Grant linearization: Capture owner резервирует slot и готовит immutable metadata, перед передачей ответа в Observation writer проверяется current scope/phase/cancellation. Commit grant и invalidation упорядочены через короткий общий lifecycle authorization record (§10.3, без ожидания GPU/IPC под lock). При invalidation до commit — discard после producer completion; если grant committed раньше, результат может прийти позже и сохраняет старый Scope; consumer не использует его для нового action, но обязан корректно release (NoRead если доступ не начинался). Никогда не retag. Проверка перед write не устраняет race partial send: как только grant committed, producer консервативно считает slot leased. Не пытаться вытеснить committed grant новым кадром. При неизвестной доставке — Retired до доказательства, а не автоматический возврат Free.
+
+Cancel acquire: если ещё не reserve — cancelled; если Writing — дождаться completion/discard; если Ready but ungranted — discard; если grant committed — TooLate/GrantCommitted, consumer обязан обработать grant и release. При потерянной связи outcome unknown -> retire. Cancellation запроса или Drop future не release GPU.
+
+### 12.4. Доказательство завершения чтения
+
+Phase G1: reuse existing hipMemcpy + hipDeviceSynchronize, оба success; consumer библиотека выдаёт receipt только после подтверждённого завершения всех операций, которые могли читать export. NoRead разрешён только если никакой GPU access к grant не был поставлен в очередь и запрещены будущие обращения. Release request идёт по Control TCP и содержит полный FrameLeaseKey, completion kind (NoRead / CopyCompleted / AllReadsCompleted), optional local completion observation QPC. В G1 нормальный метод CopyCompleted; AllReadsCompleted зарезервирован для возможного future direct-read experiment. Producer проверяет matching key/state и принимает receipt атомарно в slot owner. ACK означает receipt accepted; consumer не повторяет чтение после отправки release. Duplicate exact receipt идемпотентен в bounded bookkeeping либо AlreadyReleased/Unknown; не освобождает новый generation. Request lost -> query/retry exact release в рамках валидной сессии, не выдавать новый grant на предполагаемо свободный slot.
+
+Receipt — доверенный контракт между нашими локальными компонентами, не криптографическое доказательство GPU и не доступ к event чужого процесса. Consumer SDK должен владеть imported pointer приватно и не выдавать его произвольному policy. При нарушении consumer контракта невозможно доказать safety только TCP сообщением. Не принимать user-provided arbitrary timestamp как proof. Direct inference из imported resource, zero-copy external memory aliasing, external semaphore IPC — отдельные эксперименты, не часть начального API. D2D copy остаётся.
+
+Phase G2/G3: explicit non-default copy stream, preallocated HIP destination slots, hipMemcpyAsync(D2D), event record в том же stream после copy; completion via hipEventQuery (NotReady != success) или stream/event-specific synchronization. Только success после записанного event разрешает export release. Не query unrecorded event (может быть success), не recycle/re-record event до завершения всех использующих его зависимостей; привязать event generation к copy ticket. Destination slot ready для compute через проверенный event/stream dependency; reuse только после завершения всех downstream readers/writers (event после последней работы, join всех участвующих streams). При failure copy enqueue/event record/query или driver loss -> resource fault, unknown access retired, no release until proven. Не считать hipMemcpyAsync return завершением. Проверить memory visibility и совместимость именно D3D12 external memory → HIP D2D в установленном HIP SDK 7.14.1/RX 7700 XT/Windows. API documentation alone insufficient.
+
+Consumer может выполнять работу над HIP destination N пока export N+1 производится; он должен освободить export N сразу после copy completion, не ждать inference. До начала acquire резервировать локальный destination credit, чтобы не держать экспортированный слот из-за отсутствия места для копии. При no free HIP destination — не запрашивать кадр либо bounded discard безопасно готового unclaimed local frame, never overwrite compute-in-use. Consumer completion worker отделён от control I/O, не выполнять blocking HIP synchronization в Tokio executor.
+
+### 12.5. Freshness, backpressure и health
+
+Начальная observation demand-driven: не более одного acquire in-flight, depth ограничивает outstanding grants. После release можно запросить следующий frame, даже когда compute над локальной копией продолжается. Не вводить бесконечный producer queue. Source выбирает eligible native publication с sequence больше last delivered/watermark, ready_qpc по согласованному freshness barrier; reject old Scope, metadata mismatch, duplicate. Latest eligible не означает, что GPU увидел действие или конкретный SNAP. При занятых slots ответ Busy/ожидание в рамках deadline, не overwrite. При отсутствии eligible frame — explicit timeout/unavailable, не повторять старый кадр как новый.
+
+В G2/G3 latest-wins только для готовых локальных кадров, ещё не переданных ordered consumer; фиксировать dropped/replaced/gap counters. ObservationId относится к уникальной выдаче; source sequence gaps и local selection gaps различаются. Для temporal/experience history отдельный будущий bounded storage, не общий GPU pool. Срок актуальности от native publication, не от выдачи JSON; slow consumer может получить старый grant, но должен проверить age/Scope перед использованием. Нельзя обещать минимальный возраст без измерений.
+
+Capture health: fault/worker exit/device loss закрывает gate независимо от user intent. Capture stall при outstanding acquire/producer work имеет bounded deadline в coordinator, даже если worker заблокирован; expiry -> Faulted/Closing, revoke further grants, notify action neutral. Не объявлять намеренное отсутствие запросов GPU fault; но для Running visual action нельзя бесконечно renew на старом observation. Source-observation freshness policy и отдельный consumer liveness budget уточнить в финальном контракте; diagnostic generator exception только explicit opt-in. Frame release deadline — deadline обнаружения отказа, не deadline принудительного освобождения. Не путать bounded response с bounded GPU completion.
+
+### 12.6. D3D12 fences и расширение export pool
+
+G1–G4 сохраняют последовательный producer submission, один intermediate/allocator/list и необходимые existing barriers. Для G4 каждый output — отдельный committed resource с shared handle, slot-specific metadata и import; descriptor binding/output UAV/copy state должен соответствовать выбранному slot. Даже если другой slot Free, нельзя Reset allocator, overwrite descriptors или intermediate до завершения работ, которые их используют. Начальная multiple-export реализация не требует multiple in-flight D3D command lists; она перекрывает последовательный preprocess с чтением разных output slots в HIP. D3D12 producer completion fence подтверждает только queue work до значения, не consumer reading.
+
+Если нужен G5, выделить per-submission context (allocator, descriptors, intermediate/resource lifetimes, fence ownership), доказать dependencies и отсутствие wait cycle. Не считать два output buffer эквивалентом двух independent producer contexts. D3D11 keyed mutex/source-copy contract остаётся до отдельного сравнения. External D3D12 fence/HIP semaphore потенциально может убрать CPU round-trip для синхронизации, но support, flags, handle ownership и visibility на Windows не проверены; не добавлять в initial path. Fence counters checked monotonic, UINT64_MAX reserved as device removal; существующий wrapping increment cross-copy fence оценить и исключить silent rollover при реализации.
+
+GPU fault handling: distinguish timeout vs WAIT_FAILED vs device removed vs normal completion; после event wake повторно проверить fence value и device health; на Signal error after submission keep pending evidence. Не превращать INFINITE wait в timeout-and-free. Worker isolation позволяет supervisor остановить input, однако безопасный release может не закончиться. При device loss запрещены дальнейшие grants; no automatic recovery on same imported resources. Текущие Drop paths нужно проверить и заменить explicit cleanup там, где failure может привести к premature release либо indefinite blocking; обычный healthy path сохранить. Не вызывать принудительный device removal на пользовательской GPU для проверки.
+
+### 12.7. Reset, terminal, shutdown и process failure
+
+RESET (§11.5): закрыть gate/invalidate Scope раньше GPU wait. В начальной конфигурации drain всех старых export grants и in-flight producer writes; release старого Scope допустим по exact lease key. Consumer-owned local copies могут жить после reset только как старые данные с собственным lifetime; не использовать их для нового action/observation. Для начального consumer harness дождаться завершения локальных копий/compute перед reuse своего pool и явно очистить old-epoch pending results. READY barrier не означает visual proof. Не переимпортировать ресурсы на каждом episode reset.
+
+Terminal/fault: stop new grants; allow old lease release. Не блокировать terminal detection на capture; late grant from prior commit помечается old scope, не принимать в новый эпизод. Terminal telemetry остаётся отдельно от GPU lifetime.
+
+Shutdown ordering (§11.8): prevent new grants/reads -> normal producer completion + all consumer reads completed -> release leases -> free local HIP buffers/events/streams with their dependencies satisfied -> unmap imported HIP pointer via hipFree then hipDestroyExternalMemory -> explicit import_closed receipt with run/pool identity -> producer close shared handles/resources after D3D work done. Consumer import may be closed independently of unrelated compute only if no access remains; initial harness drains all. No network write/join under gate/SHM mutex. Lost receipt/EOF/process exit do not alone prove safe reuse; for uncertain process teardown use quarantine, bounded one failed pool/run, explicit external verified cleanup before restart. Need verify real Windows process/driver interop guarantees and handle ownership; do not infer them from Linux IPC docs. If no proof available, report unclean Pending, stop input, require user-controlled process-level recovery; no silent allocation of new pools.
+
+### 12.8. Budget and experiment matrix
+
+1280×720×4 = 7,372,800 B = 7.03125 MiB payload per packed frame. E+H=2 (G1) 14.06 MiB; 3 (G2) 21.09 MiB; 4 (G3 or G4 E2/H2) 28.125 MiB. Actual VRAM includes padded allocations, D3D textures/intermediate, driver, native resources, scratch and future ML; imported aliases not double-counted as independent payload. At 100 unique copied frames/s one full D2D copy is 703.125 MiB/s payload (not measured bandwidth). Fixed pool allocation at bootstrap; byte cap and checked size arithmetic; no per-frame GPU alloc/import. Depth and byte limits configured per env and global adapter budget future; don't allocate arbitrary ring just because 12GB available.
+
+Experiments on Windows with identical geometry/scenarios/active semantics, compare existing STEP/G0, hybrid G1, G2 and only then G3/G4 if needed. Synthetic delays 0/5/10/20/40ms in consumer and separately synthetic GPU kernels (no ML implementation) plus controlled contention with game. 100/60/30 FPS and HLDS50, repeated profiles with actual swap rate; fixed action/telemetry cadence. Measure:
+- native publication→grant→D2D complete, publication→local consumer start, end-to-end usable observation latency/age, unique useful fps, consumer and producer idle waits, slot occupancy, stale/drop counts, p50/p95/p99/max/N.
+- action accepted→SHM publication/APPLIED, server receive/progress/terminal observation intervals, neutral timing and false faults during GPU stalls; GPU latency not allowed to starve control.
+- allocation/resident/budget where available, CPU/GPU usage, GPU event timing separately from QPC, sync overhead; no unbounded log/RAM/VRAM growth.
+- tagged synthetic frame data varying every generation, per-slot checksum verified against same-source reference; delayed consumer while producer requests another frame, deliberate stale/duplicate release and wrap-limit tests, no cross-slot contamination. CPU readback only diagnostic; production host_pixel_bytes=0.
+- partial grant write/disconnect, cancel before/after grant, event not recorded/NotReady/failure, fake device removed UINT64_MAX, producer Signal failure after submission, delayed/absent release/import_closed, reset/terminal while copy pending, consumer crash, shutdown during GPU work. Use deterministic fake state-machine/fence adapters and controlled harness, not actual GPU corruption. Verify no reuse/free under unknown access; device removal fault classification and stuck-worker independent gate close.
+
+Acceptance for G1: zero ownership violations/corruption, no old-epoch retag, no host pixels, independent control with stalled capture, no resource count growth, no regressions in legacy/v2 pixel and SHM tests. Compare p95/p99 and useful throughput with baseline at equal semantics. For G2+ adopt extra depth/async copy only if repeatable improvement in useful throughput and/or age with controlled p99, no regressions in safety/deadlines or excessive GPU contention. Pre-register numerical thresholds after baseline variance is known, do not claim theoretical sum/max as real measured speedup. If G2 enough, no G4; if stream-specific copy fails or global sync necessary on target driver, keep G1 and record limitation. No requirement to force overlap if hardware prevents it.
+
+### 12.9. References and status
+
+- Microsoft: [GetCompletedValue](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12fence-getcompletedvalue) (UINT64_MAX on device removal), [GetDeviceRemovedReason](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device-getdeviceremovedreason), [CommandAllocator::Reset](https://learn.microsoft.com/windows/win32/api/d3d12/nf-d3d12-id3d12commandallocator-reset), [multi-engine synchronization](https://learn.microsoft.com/en-us/windows/win32/direct3d12/user-mode-heap-synchronization).
+- AMD: [HIP 7.14 runtime header](https://rocm.docs.amd.com/projects/HIP/en/docs-7.14.0/doxygen/html/hip__runtime__api_8h.html), [asynchronous execution](https://rocm.docs.amd.com/projects/HIP/en/latest/how-to/hip_runtime_api/asynchronous.html). API semantics verified in documentation; Windows installed SDK/driver external-resource behavior and actual overlap not tested here.
+
+Проект GPU ownership prepared. Предложены G1 baseline + progressive G2/G3/G4 tests, explicit lease grant/release/retirement and consumer-local completion, no mandatory multi-export pipeline. Не утверждены exact wire schema, окончательные budgets, physical adapter matching mechanism, stream/event support, process teardown guarantee, chosen depths and performance thresholds. Следующий шаг M−1.5.3 — критическое сквозное ревью §1–12, устранение противоречий, финальные интерфейсы и план реализации/приёмки. Новых измерений, сборок и Luna review нет; production код не менялся.
