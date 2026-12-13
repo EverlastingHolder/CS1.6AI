@@ -1,6 +1,6 @@
 # Архитектура асинхронной среды V2
 
-Статус: проект M−1.5.3, итерация 2 — модель конкурентности и IPC. Начат 03.12.2026, дополнен 13.12.2026.
+Статус: проект M−1.5.3, итерация 3 — жизненный цикл. Начат 03.12.2026, дополнен 13.12.2026.
 D-014 утверждает направление E (модульная bounded async среда с регулируемой глубиной pipeline), не конкретную физическую топологию и не разрешение на production-реализацию. Исследования и альтернативы: [ENVIRONMENT-CONTRACT.md](ENVIRONMENT-CONTRACT.md). Сохраняются [D-007–D-014](DECISIONS.md), [серверный контракт v2](ENVIRONMENT-TELEMETRY.md) и [действующий GPU-транспорт](CAPTURE.md). База исследований c5e8492606353f0be654a68662f371ecf91b8b86. Ниже предлагаемые семантические контракты; Rust-псевдотипы иллюстративны, не код и не wire ABI.
 
 ## 1. Назначение и границы
@@ -340,3 +340,155 @@ Budget model:
 ### 10.8. Статус
 
 Итерация 2 подготовлена: предложены hybrid runtime, 2 consumer TCP roles, bounded channels и gate linearization. Окончательные схемы lifecycle/rearm/epoch, GPU grant/release/retirement, wire schema и сроки остаются открыты до следующих итераций и принятия полного проекта. Архитектурный выбор runtime/IPC не считается согласованным D-014; критерии сравнения обязательны. Новых игровых замеров/сборок и независимого Luna-ревью нет, исходный код не изменён. Следующая итерация — конечный автомат и порядок переходов (M−1.5.3, итерация 3).
+
+
+## 11. Жизненный цикл — итерация 3 (13.12.2026)
+
+Проект для согласования. Основание: D-011/D-014, итерации 1–2, server/training/composition.inc, episode.inc, transport.inc и bridge/src/lib.rs в базе 376b73a0de340a1953bf2dc0e53c7807dcd01e86. Не менять серверный FSM, scoring, длительность упражнения, SHM ABI. Цель — определить локальную координацию непрерывной игры и асинхронных ресурсов, не симулировать pause/lockstep. Предложения этой итерации уточняют открытые STOP/rearm и epoch вопросы §2, §6, §10.
+
+### 11.1. Три независимые оси состояния
+
+1. Server truth: Unavailable/Resetting/Ready/Running/Terminal/Aborted — существующие фазы HLDS, authoritative только по валидным SNAP/STATUS/ERR в соответствующей server session. Unknown означает недостаток достоверных данных, не новая серверная фаза.
+2. Local lifecycle: Bootstrapping, Idle, Resetting, Ready, Starting, Running, Stopped, Terminal, Faulted, Closing, Closed. Это состояние координации среды, не подмена серверного FSM.
+3. Permission: Disarmed или Armed с текущим Scope и bounded server deadlines; даже Armed не разрешает nonzero без свежего принятого intent. Отдельно InputStatus: last committed mask/key, neutral requested/published/APPLIED/unresolved и (только диагностически) наблюдаемый neutral usercmd. ResourceStatus: import/slot/worker health, outstanding leases. Не создавать декартово произведение фаз в одном enum.
+
+Server Running может наблюдаться при local Stopped или Faulted: серверный STOP нейтрализует серверный ввод, но НЕ замораживает часы и НЕ завершает эпизод. Local Terminal означает подтверждённый или явно сообщённый сервером terminal (если финальный SNAP не получен, terminal evidence без результата). Local Faulted не генерирует фиктивный Terminal, reward или elapsed. Closed означает доказанное нормальное завершение ресурсов либо внешне подтверждённое завершение процессов/доступа; timeout сам по себе не Closed.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Bootstrapping
+    Bootstrapping --> Idle: handshake + prepare + neutral + import
+    Idle --> Resetting: RESET
+    Ready --> Resetting: RESET
+    Running --> Resetting: RESET
+    Stopped --> Resetting: RESET
+    Terminal --> Resetting: RESET
+    Resetting --> Ready: all barriers + READY SNAP
+    Ready --> Starting: START
+    Starting --> Running: valid RUNNING SNAP
+    Running --> Running: intent expiry / fresh intent
+    Running --> Terminal: terminal evidence
+    Running --> Stopped: STOP
+    Starting --> Stopped: STOP
+    Ready --> Stopped: STOP
+    Resetting --> Stopped: STOP
+    Stopped --> Terminal: terminal observed
+    Bootstrapping --> Faulted: failure
+    Idle --> Faulted: failure
+    Resetting --> Faulted: failure
+    Starting --> Faulted: failure
+    Running --> Faulted: failure
+    Ready --> Faulted: failure
+    Stopped --> Faulted: failure
+    Terminal --> Faulted: resource/session fault
+    Faulted --> Resetting: recoverable + explicit RESET
+    Faulted --> Closing: unrecoverable / shutdown
+    Closing --> Closed: verified quiescence
+    Closed --> [*]
+```
+
+SHUTDOWN из любого незакрытого состояния -> Closing (стрелки опущены). STOP из Idle/Bootstrapping закрывает gate, отменяет подготовку, при неопределённом исходе bootstrap — Closing/Faulted. Faulted сохраняет причину и возможное terminal evidence. Диаграмма показывает только допустимые основные переходы; guard conditions ниже обязательны.
+
+### 11.2. Авторитетная запись и правила времени
+
+Coordinator — единственный владелец переходов. State record: Scope, local phase, optional bound ServerEpisodeKey, latest server knowledge (key/source/receive time), observed-progress time, sticky completion/invalidation evidence, pending transition id+kind+absolute deadline, cancellation revision, resource health, permission record. Permission record под коротким gate lock содержит phase authorization, Scope, active intent identity and expiry, last valid server receipt/progress deadlines. Не дублировать mutable phase в разных workers; Bridge terminal latch остаётся защитой parser/transport, не разрешает ввод.
+
+Epoch увеличивается один раз при принятом RESET и при необратимой инвалидации текущей локальной области (STOP, fault, Terminal, shutdown): атомарно закрыть permission и пометить старые work tokens недействительными. Terminal evidence и последний результат хранятся с исходным Scope/ServerEpisodeKey, не перемаркируются новым Epoch. Повторный STOP/Terminal/fault той же инвалидации не увеличивает epoch многократно. Новый RESET после инвалидации выделяет новую область. При терминальном переходе допускается хранить отдельно closed episode record; current Scope уже не разрешает его actions/observations. Один bounded closed record до следующего успешного RESET/закрытия, не история всех попыток.
+
+Разделить identity: server session token, capture session, SHM generation не равны RunId. RunId создаётся на bootstrap и связывает конкретные соединения, client identity, импортируемый ресурс, server token. Смена server/capture session, переподключение consumer role или потеря resource identity завершает старый RunId; повторно использовать его нельзя. SHM generation change внутри диагностики/явного recovery — отдельная инвалидация; в штатном v3 unexpected change -> fault. Epoch не сбрасывается до нового RunId. Scope operations проверяются по current state; release старого lease проверяется по его собственной identity, а не только current Epoch.
+
+Переходы имеют transition id; async RPC и worker requests содержат origin Scope, transition id, source identity. Gate closure имеет приоритет; проверка и SHM commit линейризованы по §10.3. Сетевой success after cancellation не откатывает фактическое изменение сервера: поздний ответ валидируется bridge для сохранения framing и может обновить knowledge прежней операции, но не открывает gate/не публикует success отменённому переходу. Устаревший ответ другого server session не используется. При неопределённом исходе state Unknown, connection закрывается, новый RunId. В одном RunId не принимать ответы на другую операцию по совпадению фазы.
+
+### 11.3. Таблица переходов и операций
+
+| Local state | Допустимые операции | Gate / условия |
+| --- | --- | --- |
+| Bootstrapping | prepare/status, STOP, SHUTDOWN | Disarmed; no frame grant/action; все ресурсы должны подтвердить готовность |
+| Idle | RESET, status, STOP, SHUTDOWN | Disarmed; prepared, no valid exercise |
+| Resetting | status, STOP, SHUTDOWN, old lease release | Disarmed; один transition; START/ACTION/ACQUIRE reject Busy/NotReady |
+| Ready | START, RESET, ACQUIRE, status, STOP, SHUTDOWN | Disarmed; READY barrier completed; observation допустим, input нет |
+| Starting | status, STOP, SHUTDOWN, release | Disarmed; один START; новые ACTION/ACQUIRE reject Busy |
+| Running | ACTION, ACQUIRE, RESET, STOP, status, SHUTDOWN, release | Armed только при валидном Running; nonzero только с fresh intent |
+| Stopped | RESET, status, SHUTDOWN, release; повтор STOP | Disarmed; no START/rearm; server может продолжать Running/Terminal |
+| Terminal | RESET, status/final evidence, SHUTDOWN, release; STOP idempotent | Disarmed; immutable final SNAP если доступен; no new policy observations/actions |
+| Faulted | status, STOP, SHUTDOWN, release; RESET только recoverable | Disarmed; no auto-rearm |
+| Closing | status, release/import-close receipt, повтор shutdown | Disarmed; no new work; ждём доказанный drain |
+| Closed | локальный final report | Нет новых операций; новый run отдельно |
+
+READ_LIFECYCLE доступен во всех живых фазах и возвращает local phase + server knowledge/freshness + reason + Scope. Privileged READ_TELEMETRY только valid cache с identity/freshness либо unavailable; в Stopped/Faulted/Terminal старый immutable результат помечен archived, не live Running. Release допускается во всех фазах с ещё существующим lease, включая Closing. No automatic START from ACTION/STEP в новом API; legacy adapter отдельно и не меняет v3 semantics.
+
+### 11.4. Bootstrap / prepare
+
+1. Создать RunId, gate closed, bootstrap absolute deadline; стартовать владельцев, принять только совпадающие consumer roles/nonce.
+2. Server bridge HELLO v2, STATUS/PREPARE до entities_ready. Не принимать неожиданное Running как новую готовую попытку: явный reset нужен. SHM writer проверяет header/session/client identity, публикует свежую neutral и подтверждает exact APPLIED marker. Не засчитывать прошлый neutral из предыдущей сессии.
+3. Capture owner проверяет ресурс, adapter/geometry, first native publication; потребитель подтверждает успешный импорт согласованного export descriptor и готовность обоих channels. Не выдавать policy frame до READY. Если bootstrap fail — gate не открывается, bounded cleanup, fault/close.
+4. Idle только после всех подтверждений. PREPARE не запускает упражнение и не подменяет RESET. Старые server snapshots не наследуются. Для начального теста сохранить существующий бюджет подключения/подготовки до 120 s, но использовать один абсолютный bootstrap deadline, а не повторные 120 s; импорт/SHM readiness имеют отдельные ограниченные подбюджеты. Значения проверяются на целевой машине.
+
+### 11.5. RESET — барьер между локальными областями
+
+Принимать валидный reset(spec, expected_scope) только из допустимого local state с действующими healthy channels/resource owners. Одна операция, резерв response capacity до принятия. Валидация mode/scenario/angles до инвалидации; некорректный запрос не останавливает здоровую среду. После acceptance:
+
+A. В точке перехода под gate lock: close gate, отменить intent и renew, увеличить Epoch, phase Resetting, сохранить old episode evidence как interrupted/reset (не server Terminal). Invalidate pending old acquire, prevent new grants; wake workers. Старые action ids/observation results отвергаются, но release old lease принимается.
+B. Action worker force-publish fresh neutral (обойти same-mask throttle), ждать exact APPLIED по publication key с bounded deadline, не блокировать stop/fault. Без доказанного ACK барьер не завершён: не подменять watchdog estimate или ACK другой версии. Не публиковать очередной heartbeat, вытесняющий ожидаемую neutral; если lease expires это всё равно не exact barrier. Серверный STOP может быть отправлен после текущего RPC при необходимости, но не заменяет client neutral.
+C. Параллельно capture отменяет невыданные старые работы и ждёт safe quiescence: старые outstanding grants/leases освобождены, GPU owner закончил/подтвердил completion, старый output не будет выдан. Не ждать release с удержанным gate или заблокированным control reader. Если lease не возвращён к deadline -> Faulted/Closing, без принудительного reuse. При depth>1 правила возможной retirement будут рассмотрены отдельно, начально требовать drain всех старых слотов.
+D. Bridge завершает текущий SAMPLE с валидным framing или закрывает соединение при deadline. Не отправляет RESET параллельно с ним. После B/C и подтверждённой серверной доступности отправить RESET v2. PREPARE при recoverable entity error разрешён только с валидным session и в допустимой server phase. Серверный CmdStart/PostThink barrier и reset tolerances не меняются.
+E. При валидном READY SNAP ожидаемой новой server episode и исходного transition id: связать новый Scope с ServerEpisodeKey, очистить старый active cache/intent, установить visual freshness lower bound = QPC validated READY receive и capture sequence watermark из завершённого старого capture drain. Новая выдача требует frame publication строго после барьера и нового native sequence; старые кандидаты discard. Это гарантия новой доставки, НЕ proof обновлённой камеры/отрисованного SNAP.
+F. Local Ready и reset success только после всех A–E; не ждать обязательной выдачи кадра. Первый ACQUIRE в Ready отдельно ждёт eligible frame/timeout. Если START пришёл до Ready, Busy/NotReady. READY подтверждает reset server, не старт episode.
+
+Почему drain до server RESET: начальная depth=1 не допускает обещать новый frame при занятом старом export; серверный clock продолжает идти, но gate закрыт. Не блокировать runtime/control на время drain. При отказе reset оставляет новый Epoch невооружённым; прежний не восстанавливается. Если сервер успел увеличить episode и abort до публикации SNAP, следующий reset может дать пропуск episode id: текущий Rust parser ожидает последовательный +1. Для стартовой реализации такой неопределённый/неподтверждённый RESET завершает RunId, а не обходит parser. Возможность восстановления с пропущенными неопубликованными episode ids требует отдельного проверенного изменения parser; не делать молча.
+
+RESET budget proposal: neutral exact ACK до 1 s (текущий контроль), capture drain до 2 s для healthy consumer, server RESET до 3 s host absolute (server reset deadline 2 s в game time), общий до 6 s (не суммировать независимо, B/C параллельно и оставшийся budget ограничивает RPC). Это кандидаты, не измеренные пределы. При timeout ответить fault и оставить ресурсы quarantined/Closing до реального quiescence; не возвращать success. Не увеличивать lease 180 ms.
+
+### 11.6. START и Running
+
+START только Ready с current Scope, после подтверждённого reset, здоровых roles/SHM/capture, отсутствия старой отменённой transition. Новых захватов в Starting нет; уже выданное READY observation может быть прочитано и освобождено без изменения identity, его использование для первого решения допускается при freshness policy. Pending ungranted READY acquire отменяется до START, не переименовывать его Running. START не требует, чтобы GPU чтение READY кадра завершилось, пока соблюдён lease и не выдаётся новый слот сверх depth.
+
+Server START отдельный, ждёт первый валидный Running PostThink с elapsed=0. Gate закрыт до подтверждения. Проверить session/episode, transition id, deadline, resource health. После ответа local Running, запустить polling/freshness/progress deadlines; permission Armed без intent, neutral остаётся. Первый ACTION отдельно принимается, никогда не наследуется от READY или прошлого эпизода. Ненулевое действие не разрешено, если terminal уже известно или любая проверка свежести истекла. Сервер может перейти Terminal между SNAP и publication — неизвестное состояние неизбежно в polling; не обещать отсутствие действия после фактического серверного terminal до наблюдения. При обнаружении закрыть gate до ответа consumer.
+
+Candidate START timeout 2–3 s absolute с закрытым gate (сервер watchdog/command deadline), уточнить сравнительными замерами. Если STOP/SHUTDOWN пришёл во время START: отменить локальный transition, gate closed, не игнорировать поздний ответ на TCP; если сервер стал Running, он продолжает время без управляющего разрешения. Никогда не открывать gate по late START. При неизвестном исходе завершить RunId.
+
+Running имеет режимы ArmedNoIntent, ArmedIntent (не отдельные lifecycle states). Истечение intent TTL при здоровом сервере — штатный deadman: снять intent, neutral, не считать terminal/fault автоматически. Новое явно принятое свежее намерение текущего Scope может снова разрешить nonzero только при Armed и валидных server deadlines; тот же request id/старый decision/heartbeat не возобновляет. Это не rearm после STOP. Цель — переживать редкие паузы inference без сброса всей попытки, сохраняя факт интервала нейтрали для будущего experience. Истечение server freshness/progress, unhealthy resource, SHM publish fault — Faulted, а не мягкий intent expiry. Сроки от §10.6, проверяются при commit.
+
+### 11.7. STOP, Terminal, fault, recovery
+
+STOP — явная локальная остановка управления, не pause, не завершение server episode. Предлагается консервативная семантика первой реализации: explicit STOP закрывает область и требует RESET для новой попытки, отдельный RESUME/rearm не нужен. Если в будущем нужен pause/rearm внутри эпизода, согласовать отдельный контракт: HLDS не останавливается и scoring продолжается.
+- STOP принят в control reader/coordinator -> gate close/epoch invalidation, discard intent/pending capture, wake Action worker. Локальный stop acceptance означает только gate closed; финальный StopReport отдельно сообщает neutral publication/ACK, server STOP result/unknown, elapsed times, faults. Не блокировать подтверждение локального запрета до сетевого ACK. Reserved response/notification не должен копиться.
+- Action force-neutral с exact key, попытка подтвердить; если не удаётся — unresolved и native lease, без выдуманного результата. Bridge после текущего RPC отправляет STOP при здоровой сессии, не ждёт SAMPLE для нейтрализации. STOP не пересылает STEP 0. Продолжить bounded SAMPLE в Stopped, если сервер Running и соединение healthy, для сохранения фактического Terminal; не открывать gate. После terminal/abort прекратить Running polling, последующее состояние читается явно при prepare/reset.
+- Terminal evidence: валидный Terminal SNAP текущего эпизода либо достоверный structured terminal rejection/status для него. Закрыть gate при первом evidence, не ждать финальный SAMPLE. Если SNAP отсутствует, попытаться получить frozen final по existing protocol в пределах deadline, сохранить TerminalKnownNoSnapshot при failure. Никакого fabricated score. Точно повторный terminal не создаёт новый action или frame. Завершившийся кадр старой области discard, выданный lease только release. Local Terminal сохраняет immutable result, даже если позже entities/TCP lost: historical evidence остаётся, live cache unavailable.
+- Faulted: invalid framing/session/identity, Aborted, stale server progress, timeout, unhealthy worker/SHM/GPU/consumer, invariant violation. Закрыть gate, invalidate scope, attempt neutral before network cleanup. Причина и частичный результат отдельно от terminal. При soft recoverable server state (например explicit ABORTED/потеря entities с доказанным валидным TCP, здоровыми consumer/GPU/SHM, нейтраль и quiescence подтверждены) допустим явный PREPARE/RESET в том же RunId; проверить compatibility parser и server episode ordering. При uncertain RPC outcome, partial framing, disconnected role, lost resource/session, unverified GPU completion или worker failure — no in-place recovery; Closing/quarantine and fresh RunId after teardown. Для initial implementation разрешить same-run recovery только whitelist с тестами; все остальные fault cases new RunId. Никогда не повторять RESET/START автоматически.
+- Terminal racing with STOP/RESET: если terminal SNAP уже получен до reset commit, сохранить historical outcome с old episode; gate не открывать. Если RESET отправлен и server terminal не наблюдался, старый результат incomplete/interrupted, не реконструировать. Только один server RPC; поздний old result не меняет new READY. Local fault takes precedence for resource availability, historical terminal remains fact.
+
+### 11.8. SHUTDOWN, отказ потребителя и ownership
+
+Shutdown — многофазная операция. Принятие -> Closing и gate closed, no new intent/acquire/transition. Не ждать освобождения GPU для нейтрализации. Параллельно:
+1. Action owner прекращает renew, публикует нейтраль, ждёт bounded ACK. Отдельно stop outcome known/unresolved. Не оставлять Drop, способный опубликовать старую ненулевую mask; повторная neutral не должна портить exact barrier bookkeeping.
+2. Bridge при healthy framing завершает in-flight RPC, отправляет STOP/QUIT по одному, закрывает socket; deadline -> close without guessing result. Нельзя полагаться на нынешний blocking AimBridge::drop (STOP/QUIT могут ждать 6 s каждый), explicit cleanup и nonblocking fallback close. Server disconnect invalidates episode, не synthetic terminal.
+3. Capture перестаёт принимать work, отменяет ungranted acquisitions и сохраняет outstanding grants until proven release. Consumer прекращает новые GPU reads, дожидается completion всех операций, освобождает leases, затем unmap/import close (hipFree mapped pointer, hipDestroyExternalMemory по действующему CAPTURE.md). Подтверждает import_closed с RunId/resource identity по control channel. Только после этого producer release/export destruction. Release per-frame и import close — разные барьеры.
+4. Workers confirm exit, runtime закрывает channels после необходимых receipts; bounded join coordination вне async executor. Normal Closed только при quiescence/resource proof. Shutdown result: Complete, or Pending/Unclean with unresolved resources and input outcome; timeout не означает safe free. Не создавать новый run на тех же ресурсах до proof/verified process teardown.
+
+Если consumer TCP EOF: close gate при обнаружении, но не считать EOF или даже process exit сам по себе доказательством завершения GPU операций. Отдельно проверить Windows driver/interop guarantees для process teardown в GPU-итерации; до доказательства retire/quarantine potentially leased slot, запрет reuse. Если GPU fence/HIP hangs: контроль и SHM stop продолжаются; no force thread cancellation, no unsafe free; report Closing stalled, внешний согласованный process-level teardown при необходимости. Проект не обещает конечный срок освобождения при зависшем драйвере. Не создавать бесконечные quarantined pools: один faulted run с unresolved resources блокирует новый run на этих ресурсах. Initial shutdown budgets: input ACK до 1 s, network cleanup до 2 s, cooperative GPU/import drain до 3 s, общий до 5 s; параллельные бюджеты, диагностический Pending при истечении. Все параметры provisional, подтвердить на Windows; no hard realtime.
+
+### 11.9. Проверочная матрица lifecycle
+
+| Сценарий | Обязательное наблюдение |
+| --- | --- |
+| bootstrap partial roles/import fail | gate никогда не armed |
+| RESET while nonzero / pending acquire / leased frame | old epoch invalidated before waits; exact neutral; no new grant until drain; correct READY |
+| old action after reset, same numeric episode after reconnect | rejected by Scope/RunId |
+| STOP while START/RESET RPC in flight | gate closed; late success cannot rearm; server result not fabricated |
+| intent expires with healthy Running then fresh intent | neutral interval, no stale renew; fresh accepted intent only |
+| server stale/repeated SNAP | progress deadline closes gate even if receipt refreshed |
+| Terminal during frame processing or SHM mutex wait | gate closes; no nonzero commit after closure; stale frame not delivered |
+| Terminal rejection without final SNAP | sticky terminal evidence, final unavailable, no fabricated score |
+| repeated STOP/Terminal/RESET duplicate request | no unintended epoch churn/replay; exact correlation |
+| RESET fails after server increments episode | no parser bypass; safe new RunId if unknown outcome |
+| old lease release/duplicate after reset | correct slot identity, no ABA |
+| consumer disconnect, GPU stall, network partial response, SHM contention | independent neutral attempt, no fake ACK, no unsafe reuse/cleanup |
+| shutdown with import still open | Closing/Pending, not Closed |
+| restart after verified teardown | new RunId/nonce; no prior actions/snapshots |
+
+Unit/model tests with deterministic clock and injected interleavings before live run; real Windows profiles 100/60/30 FPS and actual HLDS50 with existing exercise rules. Log transition id, origin Scope, event/commit QPC, gate reason, RPC state, neutral key/outcome, leases and completion, no privileged data to policy. Test transition table including invalid requests without healthy-state mutation. No proof of new implementation yet.
+
+### 11.10. Статус и открытые решения
+
+Предложены local FSM, explicit STOP requiring RESET, мягкий intent expiry, reset neutral/drain/server barriers, terminal evidence, recovery whitelist и graceful/unclean shutdown. Не зафиксированы окончательные wire result types, slot retirement/release proof, Windows interop teardown guarantee, numeric budgets и physical runtime acceptance. GPU ownership protocol — итерация 4; затем independent architecture review, implementation plan/acceptance. Production код не изменён; сборок, новых игровых измерений и Luna review здесь нет.
