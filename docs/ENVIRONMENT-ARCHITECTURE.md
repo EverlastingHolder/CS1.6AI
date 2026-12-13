@@ -25,7 +25,7 @@ D-014 утверждает направление E (модульная bounded 
 | FrameLeaseKey | (run, slot_id, slot_generation, observation_id). Уникальное право чтения ресурса, не идентичность игрового кадра. |
 | RequestId | Корреляция команды с ответом на consumer interface. Не ActionId, не номер игрового кадра. |
 
-Состав Scope = EnvId + RunId + Epoch. Любой асинхронный результат с привязкой к эпизоду несёт исходный Scope, захваченный при постановке работы, а не текущий при завершении. ServerEpisodeKey является отдельным подтверждённым соответствием локальной области, допускается отсутствие при reset/error. Старый результат не активирует новый epoch. При начале RESET новый epoch выделяется ДО любых ожиданий/сетевых вызовов; при повторном отказе снова закрыть область. START в том же READY epoch, не создаёт новый эпизод. При STOP/expiry локальный gate закрывается; точная семантика повторного разрешения будет определена lifecycle-проектом, не возобновлять по heartbeat старого намерения.
+Состав Scope = EnvId + RunId + Epoch. Любой асинхронный результат с привязкой к эпизоду несёт исходный Scope, захваченный при постановке работы, а не текущий при завершении. ServerEpisodeKey является отдельным подтверждённым соответствием локальной области, допускается отсутствие при reset/error. Старый результат не активирует новый epoch. При начале RESET новый epoch выделяется ДО любых ожиданий/сетевых вызовов; при повторном отказе снова закрыть область. START в том же READY epoch, не создаёт новый эпизод. STOP/hard expiry закрывает текущую ревизию, не возобновлять её по heartbeat. Мягкое intent expiry снимает только право конкретного намерения и создаёт neutral obligation (§11.6.1), без нового Epoch.
 
 FrameLeaseKey сохраняет исходный Scope как provenance, но право освобождения не зависит от того, является ли этот epoch текущим. Старый release должен освободить именно соответствующий старый slot/generation после фактического завершения доступа, а не отклоняться только из-за reset. Старый release не может освободить уже переиспользованный slot. При переполнении любого монотонного счётчика — управляемая инвалидация/новая сессия; не допускать rollover с повторным ключом. Типы не использовать взаимозаменяемо даже если представлены одинаковым числом. Точное кодирование токенов, размеры полей и wire format — следующий инкремент.
 
@@ -118,7 +118,7 @@ TelemetryObservation доступен environment diagnostics/будущему �
 | --- | --- | --- |
 | Environment Runtime | Composition root, configuration, EnvId/RunId, подключение handles, порядок старта/teardown | Не принимает решение политики, не считает reward |
 | Lifecycle Coordinator | Epoch, подтверждённая привязка episode, локальное разрешение ввода, sticky terminal/fault, сериализация переходов | Не владеет server scoring, GPU texture и TCP socket |
-| Action Controller | Валидация ActionRequest, ActionId/intent, expiry/heartbeat, единственный SHM writer, публикации/ACK | Не ждёт кадр; не делает сетевой START по ненулевой маске |
+| Action Controller | Валидация ActionRequest, атомарное acceptance через PermissionRecord, единственный SHM writer, expiry/neutral/heartbeat, reader health и ACK | Не ждёт кадр; не делает сетевой START по ненулевой маске |
 | Telemetry / Server Bridge | Единственный владелец TCP v2, one RPC in flight, parse/validation/cache, deadline | Не владеет gate или SHM; не запускает параллельные RPC |
 | Observation Provider | Native capture, GPU preprocessing, publication/selection, ObservationId | Не ждёт плановый SAMPLE и не определяет server phase |
 | GPU Lease Manager | Slot identity/generation, free/writing/ready/in-use/retired, completion/release | Не освобождает по таймауту без завершения чтения; не хранит историю обучения |
@@ -145,7 +145,7 @@ flowchart TD
     O -. metrics .-> D
 ```
 
-Стрелки означают контрактные взаимодействия, не синхронные вызовы под lock. Lifecycle не ждёт GPU для закрытия gate; для разрешения нового epoch может потребоваться barrier/release. Отмена/инвалидация имеют приоритет над очередным intent. Публикация nonzero и проверка разрешения должны иметь определённую точку линеаризации, не check-then-act с незащищённым промежутком. Если операция уже committed до инвалидации, она может быть исполнена позже; это in-flight transport факт, не обещание мгновенного stop. Точный способ согласования gate, SHM mutex и deadline в следующей итерации. Не держать общую блокировку в ожидании I/O/GPU.
+Стрелки означают контрактные взаимодействия, не синхронные вызовы под lock. Lifecycle не ждёт GPU для закрытия gate; для разрешения нового epoch может потребоваться barrier/release. Отмена/инвалидация имеют приоритет над очередным intent. Публикация nonzero и проверка разрешения должны иметь определённую точку линеаризации, не check-then-act с незащищённым промежутком. Если операция уже committed до инвалидации, она может быть исполнена позже; это in-flight transport факт, не обещание мгновенного stop. Правила согласования gate, SHM mutex и deadlines — §10.3. Не держать общую блокировку в ожидании I/O/GPU.
 
 ## 6. Семантические интерфейсы (не wire format)
 
@@ -159,7 +159,7 @@ flowchart TD
 | release_observation(lease, completion) | Освобождение конкретного права после GPU completion; stale epoch release допустим для своего slot. |
 | read_lifecycle | Последняя неизменяемая локальная view, sticky переходы, source freshness; не RPC на каждый вызов. |
 | read_telemetry | Последний валидный SNAP с received_at или unavailable; privileged interface. |
-| stop / shutdown | Немедленное закрытие gate по локальному контракту, нейтраль и отдельный результат подтверждения; teardown только после безопасного release. |
+| stop / shutdown | Линеаризованное закрытие gate без ожидания внешних операций, нейтраль и отдельный результат подтверждения; teardown только после доказанного завершения зависимостей. |
 
 Нельзя считать независимость backend достаточной, если потребитель заблокирован одной командой FRAME на единственном синхронном RPC. Физический consumer IPC с независимой отправкой control и ожиданием observation, cancellation/request ids, bounded framing и shutdown — следующая итерация. Существующий STEP/FRAME/STATE сохраняется как контроль/адаптер, не объявлять STEP строгой симуляцией. Без смены server wire contract: RESET/START/SAMPLE/STOP/QUIT по-прежнему последовательно.
 
@@ -167,7 +167,7 @@ flowchart TD
 
 | Данные | Начальная ёмкость / перегрузка |
 | --- | --- |
-| Desired intent | Один latest pending slot; замещение только ещё не обработанного состояния, явный disposition |
+| Desired intent | Один authoritative accepted latest intent в PermissionRecord; замена при acceptance, wake worker; отдельная sticky neutral obligation и явный disposition |
 | Lifecycle request | Один переход in-flight; второй busy/reject. STOP/fault не ждёт заполненного канала |
 | Telemetry cache | Один immutable SNAP/status текущей области; sticky final evidence до согласованного reset/close |
 | Observation leases | Configurable bounded depth; начать 1 export slot; не переиспользовать leased resource |
